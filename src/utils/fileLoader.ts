@@ -8,12 +8,38 @@ import { TDSLoader } from 'three/examples/jsm/loaders/TDSLoader.js';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { ModelStats, SubMeshInfo } from '../types/studio';
 import { parseBlendFile } from './blendParser';
-import { ensureGeometryAttributes } from './proceduralTextures';
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function disposeSourceTree(root: THREE.Object3D): void {
+  const seenGeos = new Set<THREE.BufferGeometry>();
+  const seenMats = new Set<THREE.Material>();
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry && !seenGeos.has(mesh.geometry)) {
+      seenGeos.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    if (mesh.material) {
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of list) {
+        if (m && !seenMats.has(m)) {
+          seenMats.add(m);
+          m.dispose();
+        }
+      }
+    }
+  });
+}
+
+function ensureNormalsOnly(geometry: THREE.BufferGeometry): void {
+  if (geometry.attributes.position && !geometry.attributes.normal) {
+    geometry.computeVertexNormals();
+  }
 }
 
 export function computeGroupStats(
@@ -39,7 +65,7 @@ export function computeGroupStats(
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
       const geo = mesh.geometry as THREE.BufferGeometry;
-      ensureGeometryAttributes(geo);
+      ensureNormalsOnly(geo);
 
       const vCount = geo.attributes.position ? geo.attributes.position.count : 0;
       const tCount = geo.index
@@ -125,7 +151,7 @@ export async function load3DFile(
   if (ext === 'stl') {
     const loader = new STLLoader();
     const geometry = loader.parse(buffer);
-    ensureGeometryAttributes(geometry);
+    ensureNormalsOnly(geometry);
     const hasVertexColors = geometry.hasAttribute('color');
     const stlMat = new THREE.MeshPhysicalMaterial({
       name: 'STL_Orijinal_Yuzey',
@@ -155,7 +181,7 @@ export async function load3DFile(
     objGroup.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const m = (child as THREE.Mesh).clone();
-        ensureGeometryAttributes(m.geometry);
+        ensureNormalsOnly(m.geometry);
         if (m.material) {
           m.userData.originalMaterial = Array.isArray(m.material)
             ? m.material.map((mat) => mat.clone())
@@ -185,7 +211,7 @@ export async function load3DFile(
         const g = src.geometry.clone();
         src.updateMatrixWorld(true);
         g.applyMatrix4(src.matrixWorld);
-        ensureGeometryAttributes(g);
+        ensureNormalsOnly(g);
         const origMat = Array.isArray(src.material)
           ? src.material.map((mat) => mat.clone())
           : src.material
@@ -199,6 +225,7 @@ export async function load3DFile(
         group.add(m);
       }
     });
+    disposeSourceTree(gltf.scene);
     if (group.children.length === 0) {
       throw new Error('GLB/GLTF dosyası içinde 3B ağ yapısı bulunamadı.');
     }
@@ -209,7 +236,7 @@ export async function load3DFile(
   if (ext === 'ply') {
     const loader = new PLYLoader();
     const geometry = loader.parse(buffer);
-    ensureGeometryAttributes(geometry);
+    ensureNormalsOnly(geometry);
     const hasColors = geometry.hasAttribute('color');
     const plyMat = new THREE.MeshPhysicalMaterial({
       name: 'PLY_Orijinal_Yuzey',
@@ -239,7 +266,7 @@ export async function load3DFile(
         const g = src.geometry.clone();
         src.updateMatrixWorld(true);
         g.applyMatrix4(src.matrixWorld);
-        ensureGeometryAttributes(g);
+        ensureNormalsOnly(g);
         const origMat = Array.isArray(src.material)
           ? src.material.map((mat) => mat.clone())
           : src.material
@@ -253,6 +280,7 @@ export async function load3DFile(
         group.add(m);
       }
     });
+    disposeSourceTree(fbxGroup);
     if (group.children.length === 0) {
       throw new Error('FBX dosyası içinde 3B ağ geometrisi bulunamadı.');
     }
@@ -271,7 +299,7 @@ export async function load3DFile(
         const g = src.geometry.clone();
         src.updateMatrixWorld(true);
         g.applyMatrix4(src.matrixWorld);
-        ensureGeometryAttributes(g);
+        ensureNormalsOnly(g);
         const origMat = Array.isArray(src.material)
           ? src.material.map((mat) => mat.clone())
           : src.material
@@ -285,6 +313,7 @@ export async function load3DFile(
         group.add(m);
       }
     });
+    disposeSourceTree(tdsGroup);
     if (group.children.length === 0) {
       throw new Error('3DS dosyası içinde 3B nesne bulunamadı.');
     }
@@ -307,7 +336,7 @@ export async function load3DFile(
         const g = src.geometry.clone();
         src.updateMatrixWorld(true);
         g.applyMatrix4(src.matrixWorld);
-        ensureGeometryAttributes(g);
+        ensureNormalsOnly(g);
         const origMat = Array.isArray(src.material)
           ? src.material.map((mat) => mat.clone())
           : src.material
@@ -321,6 +350,7 @@ export async function load3DFile(
         group.add(m);
       }
     });
+    disposeSourceTree(collada.scene);
     if (group.children.length === 0) {
       throw new Error('DAE (Collada) dosyası içinde 3B geometri bulunamadı.');
     }

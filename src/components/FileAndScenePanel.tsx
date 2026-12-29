@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import {
   ArrowDownToLine,
+  Clock,
   Download,
   Eye,
   EyeOff,
@@ -9,17 +10,21 @@ import {
   Layers,
   RotateCcw,
   Sliders,
+  Trash2,
   Wand2,
   X,
 } from 'lucide-react';
 import { ModelStats, TransformSettings } from '../types/studio';
 import { SAMPLE_MODELS, downloadSampleBlendFile } from '../utils/sampleModels';
 import { Language, SAMPLE_MODEL_TRANSLATIONS, t } from '../utils/i18n';
+import { MAX_RECENT_FILES, RecentWorkMeta } from '../utils/recentFilesStore';
 
 interface FileAndScenePanelProps {
   language: Language;
   modelStats: ModelStats;
   activeSampleId: string | null;
+  recentFiles: RecentWorkMeta[];
+  activeRecentId: string | null;
   transformSettings: TransformSettings;
   isSelectingBase: boolean;
   onToggleSelectingBase: (active: boolean) => void;
@@ -28,16 +33,37 @@ interface FileAndScenePanelProps {
   onClearBase: () => void;
   onSelectFile: (file: File) => void;
   onSelectSample: (sampleId: string) => void;
+  onRestoreRecent: (entry: RecentWorkMeta) => void;
+  onDeleteRecent: (id: string) => void;
   onToggleSubMeshVisibility: (subMeshId: string) => void;
   onUpdateTransform: (partial: Partial<TransformSettings>) => void;
   onResetTransform: () => void;
   onClose?: () => void;
 }
 
+function formatRelativeTime(timestamp: number, language: Language): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) {
+    return t(language, 'Az önce', 'Just now');
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return t(language, `${diffMin} dk önce`, `${diffMin}m ago`);
+  }
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) {
+    return t(language, `${diffHr} sa önce`, `${diffHr}h ago`);
+  }
+  const diffDay = Math.floor(diffHr / 24);
+  return t(language, `${diffDay} gün önce`, `${diffDay}d ago`);
+}
+
 export const FileAndScenePanel: React.FC<FileAndScenePanelProps> = ({
   language,
   modelStats,
   activeSampleId,
+  recentFiles,
+  activeRecentId,
   transformSettings,
   isSelectingBase,
   onToggleSelectingBase,
@@ -46,6 +72,8 @@ export const FileAndScenePanel: React.FC<FileAndScenePanelProps> = ({
   onClearBase,
   onSelectFile,
   onSelectSample,
+  onRestoreRecent,
+  onDeleteRecent,
   onToggleSubMeshVisibility,
   onUpdateTransform,
   onResetTransform,
@@ -132,6 +160,123 @@ export const FileAndScenePanel: React.FC<FileAndScenePanelProps> = ({
             <span>{t(language, 'Örnek .blend İndir', 'Download .blend')}</span>
           </button>
         </div>
+      </div>
+
+      {/* 1b. Recent Work History (Last 3 Files - Persisted in IndexedDB) */}
+      <div className="p-4 sm:p-5 border-b border-white/[0.07]">
+        <div className="flex items-center justify-between mb-2.5">
+          <div className="flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <h3 className="text-xs font-semibold text-slate-300">
+              {t(
+                language,
+                `Çalışma Geçmişi (Son ${MAX_RECENT_FILES})`,
+                `Recent Work (Last ${MAX_RECENT_FILES})`
+              )}
+            </h3>
+          </div>
+          {recentFiles.length > 0 && (
+            <span className="text-[10px] font-mono-tabular text-slate-500">
+              {recentFiles.length}/{MAX_RECENT_FILES}
+            </span>
+          )}
+        </div>
+
+        {recentFiles.length === 0 ? (
+          <p className="text-[11px] leading-relaxed text-slate-500">
+            {t(
+              language,
+              'Yüklediğiniz son 3 dosya ve taban/malzeme/kalıp ayarları cihazınızda otomatik saklanır. Yenileme sonrası tek dokunuşla geri yükleyebilirsiniz.',
+              'Your last 3 uploaded files and base/material/mold settings are saved locally so you can restore them in one tap after a refresh.'
+            )}
+          </p>
+        ) : (
+          <div className="space-y-1.5">
+            {recentFiles.map((entry) => {
+              const isActive = activeRecentId === entry.id;
+              return (
+                <div
+                  key={entry.id}
+                  className={`group flex items-center gap-2.5 p-2 rounded-lg border transition-colors ${
+                    isActive
+                      ? 'bg-amber-500/12 border-amber-500/40'
+                      : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.05]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onRestoreRecent(entry)}
+                    className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                    title={t(
+                      language,
+                      `${entry.fileName} dosyasını ve kayıtlı ayarlarını geri yükle`,
+                      `Restore ${entry.fileName} and its saved settings`
+                    )}
+                  >
+                    <div className="w-11 h-11 rounded-md overflow-hidden shrink-0 bg-[#0B0D11] border border-white/[0.08] flex items-center justify-center">
+                      {entry.thumbnailDataUrl ? (
+                        <img
+                          src={entry.thumbnailDataUrl}
+                          alt={entry.fileName}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-[10px] font-mono-tabular font-semibold text-amber-400">
+                          .{entry.fileFormat.toLowerCase()}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-white truncate">
+                          {entry.fileName}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 text-[10px] text-slate-400 font-mono-tabular mt-0.5 truncate">
+                        <span>{entry.fileSizeLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {entry.triangleCount.toLocaleString(numLocale)}{' '}
+                          {t(language, 'üçg', 'tri')}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
+                        <span className="text-slate-500">
+                          {formatRelativeTime(entry.updatedAt, language)}
+                        </span>
+                        {isActive && (
+                          <span className="text-amber-400 font-medium">
+                            · {t(language, 'Açık', 'Open')}
+                          </span>
+                        )}
+                        {entry.transformSettings.baseQuaternion && (
+                          <span className="text-emerald-400/90">
+                            · {t(language, 'Taban', 'Base')}
+                          </span>
+                        )}
+                        {entry.moldSettings.enabled && (
+                          <span className="text-cyan-400/90">
+                            · {t(language, 'Kalıp', 'Mold')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onDeleteRecent(entry.id)}
+                    className="p-1.5 rounded-md text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+                    title={t(language, 'Geçmişten Sil', 'Remove from History')}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 2. Built-in Sample CAD / Blender Models */}

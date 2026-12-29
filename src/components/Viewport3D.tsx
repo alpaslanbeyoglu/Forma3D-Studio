@@ -56,6 +56,7 @@ interface Viewport3DProps {
   isLoading: boolean;
   loadingMessage: string;
   captureScreenshotRef: React.MutableRefObject<(() => void) | null>;
+  captureThumbnailRef?: React.MutableRefObject<(() => string | null) | null>;
   autoSelectBaseRef?: React.MutableRefObject<(() => boolean) | null>;
   onSnapshotCaptured?: (snapshot: { blob: Blob; url: string; fileName: string }) => void;
 }
@@ -75,21 +76,16 @@ function disposeObjectResources(root: THREE.Object3D, skipMaterials?: Set<THREE.
     for (const m of list) {
       if (m && !seenMats.has(m) && !skipMaterials?.has(m)) {
         seenMats.add(m);
-        // Dispose texture maps owned by material (skip shared cached textures? handled cautiously)
         m.dispose();
       }
     }
   });
 }
 
-function detectSoftwareWebGL(): boolean {
+function isSoftwareGlContext(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
   try {
-    const probe = document.createElement('canvas');
-    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
-    if (!gl) return true;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const gpu = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
     return false;
@@ -134,6 +130,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   isLoading,
   loadingMessage,
   captureScreenshotRef,
+  captureThumbnailRef,
   autoSelectBaseRef,
   onSnapshotCaptured,
 }) => {
@@ -239,8 +236,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     camera.position.set(3.8 * initDf, 2.6 * initDf, 4.4 * initDf);
     cameraRef.current = camera;
 
-    const isSoftwareGl = detectSoftwareWebGL();
-    isSoftwareGlRef.current = isSoftwareGl;
     const isMobileTouch =
       window.matchMedia?.('(pointer: coarse)').matches ||
       /iPad|iPhone|iPod|Android/i.test(navigator.userAgent);
@@ -248,7 +243,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
+        antialias: !isMobileTouch,
         powerPreference: 'high-performance',
         preserveDrawingBuffer: false,
       });
@@ -264,9 +259,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
     }
 
+    const isSoftwareGl = isSoftwareGlContext(renderer.getContext());
+    isSoftwareGlRef.current = isSoftwareGl;
+
     renderer.setSize(width, height);
-    // Cap DPR to 1.5 on mobile touch devices and 1.0 on software WebGL to prevent VRAM reloads
-    const maxDpr = isSoftwareGl ? 1 : isMobileTouch ? 1.5 : 2;
+    // Cap DPR strictly on mobile touch devices and software WebGL to prevent VRAM reloads
+    const maxDpr = isSoftwareGl ? 1 : isMobileTouch ? 1.25 : 2;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -537,6 +535,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       coneMesh.geometry.dispose();
       arrowMat.dispose();
       controls.dispose();
+      if (modelHolderRef.current) {
+        disposeObjectResources(modelHolderRef.current);
+      }
+      if (moldHolderRef.current) {
+        disposeObjectResources(moldHolderRef.current);
+      }
+      try {
+        renderer.forceContextLoss();
+      } catch {
+        // ignore
+      }
       renderer.dispose();
       envTarget.dispose();
     };
@@ -622,6 +631,38 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       }
     };
   }, [captureScreenshotRef]);
+
+  // Expose ultra-lightweight 180px thumbnail capture for Recent Files history cards
+  useEffect(() => {
+    if (!captureThumbnailRef) return;
+    captureThumbnailRef.current = () => {
+      try {
+        const renderer = rendererRef.current;
+        const scene = sceneRef.current;
+        const camera = cameraRef.current;
+        if (!renderer || !scene || !camera) return null;
+        const gl = renderer.getContext();
+        if (!gl || gl.isContextLost()) return null;
+
+        renderer.render(scene, camera);
+        const src = renderer.domElement;
+        const maxSide = 180;
+        const scale = Math.min(1, maxSide / Math.max(src.width || 1, src.height || 1));
+        const off = document.createElement('canvas');
+        off.width = Math.max(1, Math.round((src.width || 1) * scale));
+        off.height = Math.max(1, Math.round((src.height || 1) * scale));
+        const ctx = off.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(src, 0, 0, off.width, off.height);
+        const dataUrl = off.toDataURL('image/jpeg', 0.65);
+        off.width = 0;
+        off.height = 0;
+        return dataUrl;
+      } catch {
+        return null;
+      }
+    };
+  }, [captureThumbnailRef]);
 
   // Mount / normalize modelGroup when changed (and properly dispose previous model resources)
   useEffect(() => {
@@ -1268,7 +1309,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       <div ref={containerRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
       {/* Top-Left Camera Angle Switcher HUD */}
-      <div className="absolute top-2.5 left-2.5 md:top-4 md:left-4 z-10 flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-black/60 backdrop-blur-md border border-white/10 max-w-[calc(100vw-76px)] overflow-x-auto no-scrollbar">
+      <div className="absolute top-2.5 left-2.5 md:top-4 md:left-4 z-10 flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-[#0B0D11]/90 border border-white/10 max-w-[calc(100vw-76px)] overflow-x-auto no-scrollbar">
         {(
           [
             {
@@ -1357,7 +1398,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       )}
 
       {/* Mobile Right-Edge Vertical Quick-Toggle Dock (Prevents bottom bar stacking on iPhone) */}
-      <div className="lg:hidden absolute top-2.5 right-2.5 z-10 flex flex-col items-center gap-1 p-1 rounded-xl bg-black/60 backdrop-blur-md border border-white/10 shadow-xl">
+      <div className="lg:hidden absolute top-2.5 right-2.5 z-10 flex flex-col items-center gap-1 p-1 rounded-xl bg-[#0B0D11]/90 border border-white/10 shadow-xl">
         <button
           type="button"
           onClick={() => onToggleSelectingBase(!isSelectingBase)}
@@ -1422,7 +1463,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       </div>
 
       {/* Desktop Bottom Floating Viewport Quick Toolbar */}
-      <div className="hidden lg:flex absolute bottom-4 left-1/2 -translate-x-1/2 z-10 items-center gap-1.5 px-2 py-1.5 rounded-xl bg-black/65 backdrop-blur-md border border-white/10 shadow-xl">
+      <div className="hidden lg:flex absolute bottom-4 left-1/2 -translate-x-1/2 z-10 items-center gap-1.5 px-2 py-1.5 rounded-xl bg-[#0B0D11]/92 border border-white/10 shadow-xl">
         <button
           type="button"
           onClick={() => onToggleSelectingBase(!isSelectingBase)}
@@ -1553,7 +1594,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       </div>
 
       {/* Subtle Bottom-Left Controls Hint for Desktop / Mobile */}
-      <div className="hidden lg:flex absolute bottom-4 left-4 z-10 items-center gap-2 px-3 py-1.5 rounded-lg bg-black/50 backdrop-blur-sm border border-white/10 text-[11px] text-slate-300">
+      <div className="hidden lg:flex absolute bottom-4 left-4 z-10 items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0B0D11]/85 border border-white/10 text-[11px] text-slate-300">
         <Eye className="w-3.5 h-3.5 text-amber-400 shrink-0" />
         <span>{t(language, 'Sol Tık: Döndür', 'Left Click: Orbit')}</span>
         <span aria-hidden="true" className="text-white/30">·</span>
@@ -1566,7 +1607,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       {/* Drag & Drop File Overlay */}
       {isDraggingOver && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-md border-2 border-dashed border-amber-400 m-4 rounded-2xl pointer-events-none">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/90 border-2 border-dashed border-amber-400 m-4 rounded-2xl pointer-events-none">
           <Upload className="w-12 h-12 text-amber-400 mb-3 animate-bounce" />
           <p className="text-lg font-display font-semibold text-white">
             {t(
@@ -1587,7 +1628,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       {/* Loading Overlay */}
       {isLoading && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 backdrop-blur-sm">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/88">
           <div className="w-10 h-10 rounded-full border-2 border-amber-500 border-t-transparent animate-spin mb-3" />
           <p className="text-sm font-medium text-white">{loadingMessage}</p>
         </div>
@@ -1606,10 +1647,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           <p className="text-xs text-slate-400 max-w-md mb-4">
             {t(
               language,
-              'Tarayıcınız 3B donanım hızlandırmasını geçici olarak sıfırladı. Sahneyi yeniden başlatmak için sayfayı yenileyebilir veya varsayılan kameraya dönebilirsiniz.',
-              'Your browser temporarily reset 3D hardware acceleration. Refresh the page or reset the camera to restore the scene.'
+              'Tarayıcınız 3B donanım hızlandırmasını geçici olarak sıfırladı. Sahneyi yeniden başlatmak için aşağıdaki düğmeyle sayfayı yenileyin — son 3 dosyanız Çalışma Geçmişi bölümünde saklanıyor.',
+              'Your browser temporarily reset 3D hardware acceleration. Reload below to restart the scene — your last 3 files remain saved in Recent Work.'
             )}
           </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{t(language, 'Sahneyi Yenile', 'Reload Scene')}</span>
+          </button>
         </div>
       )}
     </div>

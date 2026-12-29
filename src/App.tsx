@@ -38,6 +38,15 @@ import { MaterialAndLightingInspector } from './components/MaterialAndLightingIn
 import { UsdzExportModal } from './components/UsdzExportModal';
 
 import { computeFlippedBaseQuaternion } from './utils/baseSelector';
+import {
+  RecentWorkMeta,
+  buildRecentEntryId,
+  deleteRecentFile,
+  listRecentFiles,
+  loadRecentFileBlob,
+  saveRecentFileEntry,
+  updateRecentEntrySettings,
+} from './utils/recentFilesStore';
 
 const DEFAULT_TRANSFORM: TransformSettings = {
   scale: 1.0,
@@ -105,9 +114,15 @@ export default function App() {
     fileName: string;
   } | null>(null);
 
+  const [recentFiles, setRecentFiles] = useState<RecentWorkMeta[]>([]);
+  const [activeRecentId, setActiveRecentId] = useState<string | null>(null);
+
   const captureScreenshotRef = useRef<(() => void) | null>(null);
+  const captureThumbnailRef = useRef<(() => string | null) | null>(null);
   const autoSelectBaseRef = useRef<(() => boolean) | null>(null);
   const headerFileInputRef = useRef<HTMLInputElement | null>(null);
+  const isRestoringRecentRef = useRef(false);
+  const thumbTimerRef = useRef<number | null>(null);
 
   const toggleLanguage = () => {
     setLanguage((prev) => {
@@ -128,6 +143,7 @@ export default function App() {
 
     setErrorBanner(null);
     setActiveSampleId(sampleId);
+    setActiveRecentId(null);
     const group = sample.buildGroup();
     const ext = sample.formatBadge.toLowerCase();
     const stats = computeGroupStats(
@@ -148,9 +164,10 @@ export default function App() {
     }));
   }, []);
 
-  // Load initial sample model on mount & sync iOS Safari visualViewport height
+  // Load initial sample model & recent file history metadata on mount (never auto-load binary to prevent crash loops)
   useEffect(() => {
     handleSelectSample('turbine_stl');
+    listRecentFiles().then((items) => setRecentFiles(items));
 
     const updateAppHeight = () => {
       const vv = window.visualViewport;
@@ -167,12 +184,61 @@ export default function App() {
     window.visualViewport?.addEventListener('scroll', updateAppHeight);
 
     return () => {
+      if (thumbTimerRef.current !== null) {
+        window.clearTimeout(thumbTimerRef.current);
+      }
       window.removeEventListener('resize', updateAppHeight);
       window.removeEventListener('orientationchange', updateAppHeight);
       window.visualViewport?.removeEventListener('resize', updateAppHeight);
       window.visualViewport?.removeEventListener('scroll', updateAppHeight);
     };
   }, [handleSelectSample]);
+
+  // Debounced persistence of workspace settings for the active recent file
+  useEffect(() => {
+    if (!activeRecentId || isRestoringRecentRef.current) return;
+    const targetId = activeRecentId;
+    const timer = window.setTimeout(() => {
+      const updatedAt = Date.now();
+      updateRecentEntrySettings(targetId, {
+        materialSettings,
+        lightingSettings,
+        transformSettings,
+        moldSettings,
+        updatedAt,
+      }).then((updated) => {
+        if (!updated) return;
+        setRecentFiles((prev) => {
+          const exists = prev.some((item) => item.id === updated.id);
+          if (!exists) return prev;
+          return prev
+            .map((item) => (item.id === updated.id ? updated : item))
+            .sort((a, b) => b.updatedAt - a.updatedAt);
+        });
+      });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [activeRecentId, materialSettings, lightingSettings, transformSettings, moldSettings]);
+
+  const scheduleThumbnailCapture = useCallback((entryId: string) => {
+    if (thumbTimerRef.current !== null) {
+      window.clearTimeout(thumbTimerRef.current);
+    }
+    thumbTimerRef.current = window.setTimeout(() => {
+      thumbTimerRef.current = null;
+      const thumb = captureThumbnailRef.current?.();
+      if (!thumb) return;
+      updateRecentEntrySettings(entryId, { thumbnailDataUrl: thumb }).then((updated) => {
+        if (!updated) return;
+        setRecentFiles((prev) =>
+          prev.map((item) =>
+            item.id === updated.id ? { ...item, thumbnailDataUrl: thumb } : item
+          )
+        );
+      });
+    }, 800);
+  }, []);
 
   // Handle user uploading a 3D file (.blend, .blend1, .stl, .obj, .glb, .ply, .fbx, .3ds, .dae)
   const handleFileLoad = useCallback(
@@ -196,16 +262,49 @@ export default function App() {
 
       try {
         const { group, stats } = await load3DFile(file);
+        const nextMaterial: MaterialSettings = {
+          ...materialSettings,
+          useOriginalMaterials: true,
+          presetId: 'original',
+        };
+        const entryId = buildRecentEntryId(file.name, file.size);
+
+        isRestoringRecentRef.current = true;
         setActiveSampleId(null);
+        setActiveRecentId(entryId);
         setModelGroup(group);
         setModelStats(stats);
         setTransformSettings(DEFAULT_TRANSFORM);
         setIsSelectingBase(false);
-        setMaterialSettings((prev) => ({
-          ...prev,
-          useOriginalMaterials: true,
-          presetId: 'original',
-        }));
+        setMaterialSettings(nextMaterial);
+
+        const meta: RecentWorkMeta = {
+          id: entryId,
+          fileName: file.name,
+          fileFormat: stats.fileFormat,
+          fileSizeBytes: file.size,
+          fileSizeLabel: stats.fileSize,
+          triangleCount: stats.triangleCount,
+          vertexCount: stats.vertexCount,
+          updatedAt: Date.now(),
+          sourceType: 'file',
+          sampleId: null,
+          thumbnailDataUrl: null,
+          materialSettings: nextMaterial,
+          lightingSettings,
+          transformSettings: DEFAULT_TRANSFORM,
+          moldSettings,
+        };
+
+        // Pass native File blob directly to IndexedDB to avoid extra heap allocation
+        saveRecentFileEntry(meta, file).then((nextList) => {
+          setRecentFiles(nextList);
+          scheduleThumbnailCapture(entryId);
+        });
+
+        window.setTimeout(() => {
+          isRestoringRecentRef.current = false;
+        }, 120);
       } catch (err) {
         setErrorBanner(
           err instanceof Error
@@ -220,8 +319,96 @@ export default function App() {
         setIsLoading(false);
       }
     },
-    [language]
+    [language, materialSettings, lightingSettings, moldSettings, scheduleThumbnailCapture]
   );
+
+  // Restore one of the last 3 saved files and its workspace settings from IndexedDB
+  const handleRestoreRecent = useCallback(
+    async (entry: RecentWorkMeta) => {
+      if (entry.sourceType === 'sample' && entry.sampleId) {
+        handleSelectSample(entry.sampleId);
+        setMaterialSettings(entry.materialSettings);
+        setLightingSettings(entry.lightingSettings);
+        setTransformSettings(entry.transformSettings);
+        setMoldSettings(entry.moldSettings);
+        return;
+      }
+
+      setIsLoading(true);
+      setErrorBanner(null);
+      setLoadingMessage(
+        t(
+          language,
+          `${entry.fileName} ve kayıtlı ayarları geri yükleniyor...`,
+          `Restoring ${entry.fileName} and saved settings...`
+        )
+      );
+
+      try {
+        const storedFile = await loadRecentFileBlob(entry.id);
+        if (!storedFile) {
+          setErrorBanner(
+            t(
+              language,
+              'Bu dosyanın cihaz önbelleğindeki verisi bulunamadı. Dosyayı yeniden yükleyebilirsiniz.',
+              'Cached file data could not be found on this device. Please re-import the file.'
+            )
+          );
+          return;
+        }
+
+        const { group, stats } = await load3DFile(storedFile);
+
+        isRestoringRecentRef.current = true;
+        setActiveSampleId(null);
+        setActiveRecentId(entry.id);
+        setModelGroup(group);
+        setModelStats(stats);
+        setMaterialSettings(entry.materialSettings);
+        setLightingSettings(entry.lightingSettings);
+        setTransformSettings(entry.transformSettings);
+        setMoldSettings(entry.moldSettings);
+        setIsSelectingBase(false);
+
+        const now = Date.now();
+        updateRecentEntrySettings(entry.id, { updatedAt: now }).then((updated) => {
+          if (!updated) return;
+          setRecentFiles((prev) =>
+            prev
+              .map((item) => (item.id === updated.id ? updated : item))
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+          );
+        });
+
+        if (!entry.thumbnailDataUrl) {
+          scheduleThumbnailCapture(entry.id);
+        }
+
+        window.setTimeout(() => {
+          isRestoringRecentRef.current = false;
+        }, 120);
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : t(
+                language,
+                'Kayıtlı çalışma geri yüklenirken bir hata oluştu.',
+                'Failed to restore saved workspace.'
+              )
+        );
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [language, handleSelectSample, scheduleThumbnailCapture]
+  );
+
+  const handleDeleteRecent = useCallback(async (id: string) => {
+    const nextList = await deleteRecentFile(id);
+    setRecentFiles(nextList);
+    setActiveRecentId((prev) => (prev === id ? null : prev));
+  }, []);
 
   // Live binary .blend parser verification test triggered from Top Bar
   const handleRunLiveBlendBinaryTest = async () => {
@@ -246,6 +433,7 @@ export default function App() {
         parsed.blenderVersion
       );
       setActiveSampleId(null);
+      setActiveRecentId(null);
       setModelGroup(parsed.group);
       setModelStats(stats);
       setTransformSettings(DEFAULT_TRANSFORM);
@@ -586,6 +774,8 @@ export default function App() {
             language={language}
             modelStats={modelStats}
             activeSampleId={activeSampleId}
+            recentFiles={recentFiles}
+            activeRecentId={activeRecentId}
             transformSettings={transformSettings}
             isSelectingBase={isSelectingBase}
             onToggleSelectingBase={setIsSelectingBase}
@@ -594,6 +784,8 @@ export default function App() {
             onClearBase={handleClearBase}
             onSelectFile={handleFileLoad}
             onSelectSample={handleSelectSample}
+            onRestoreRecent={handleRestoreRecent}
+            onDeleteRecent={handleDeleteRecent}
             onToggleSubMeshVisibility={handleToggleSubMeshVisibility}
             onUpdateTransform={handleUpdateTransform}
             onResetTransform={() => {
@@ -607,7 +799,7 @@ export default function App() {
         <main className="flex-1 relative min-w-0 min-h-0 h-full">
           {errorBanner && (
             <div className="absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-30 max-w-lg w-full px-4">
-              <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-red-950/90 backdrop-blur-md border border-red-500/40 text-red-200 text-xs shadow-xl">
+              <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-red-950/95 border border-red-500/40 text-red-200 text-xs shadow-xl">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                   <span>{errorBanner}</span>
@@ -640,6 +832,7 @@ export default function App() {
             isLoading={isLoading}
             loadingMessage={loadingMessage}
             captureScreenshotRef={captureScreenshotRef}
+            captureThumbnailRef={captureThumbnailRef}
             autoSelectBaseRef={autoSelectBaseRef}
             onSnapshotCaptured={handleSnapshotCaptured}
           />
@@ -698,6 +891,8 @@ export default function App() {
                   language={language}
                   modelStats={modelStats}
                   activeSampleId={activeSampleId}
+                  recentFiles={recentFiles}
+                  activeRecentId={activeRecentId}
                   transformSettings={transformSettings}
                   isSelectingBase={isSelectingBase}
                   onToggleSelectingBase={(active) => {
@@ -718,6 +913,11 @@ export default function App() {
                     handleSelectSample(sampleId);
                     setMobileSheet('none');
                   }}
+                  onRestoreRecent={(entry) => {
+                    handleRestoreRecent(entry);
+                    setMobileSheet('none');
+                  }}
+                  onDeleteRecent={handleDeleteRecent}
                   onToggleSubMeshVisibility={handleToggleSubMeshVisibility}
                   onUpdateTransform={handleUpdateTransform}
                   onResetTransform={() => {
@@ -759,7 +959,7 @@ export default function App() {
       </div>
 
       {/* Mobile Studio Bottom Navigation Bar — iOS Safari & iPhone 14 Pro Max Home Indicator safe */}
-      <nav className="lg:hidden shrink-0 bg-[#12151C]/95 backdrop-blur-xl border-t border-white/[0.08] grid grid-cols-5 items-center px-1.5 pt-1.5 ios-safe-bottom-nav z-30">
+      <nav className="lg:hidden shrink-0 bg-[#12151C] border-t border-white/[0.08] grid grid-cols-5 items-center px-1.5 pt-1.5 ios-safe-bottom-nav z-30">
         <button
           type="button"
           onClick={() => headerFileInputRef.current?.click()}
