@@ -44,7 +44,10 @@ import {
   deleteRecentFile,
   listRecentFiles,
   loadRecentFileBlob,
+  parseCompactMeshBlob,
   saveRecentFileEntry,
+  serializeCompactMeshBlob,
+  shouldUseCompactBlob,
   updateRecentEntrySettings,
 } from './utils/recentFilesStore';
 
@@ -106,6 +109,7 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('Model hazırlanıyor...');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isSelectingBase, setIsSelectingBase] = useState(false);
   const [snapshotPreview, setSnapshotPreview] = useState<{
@@ -142,6 +146,7 @@ export default function App() {
     if (!sample) return;
 
     setErrorBanner(null);
+    setInfoBanner(null);
     setActiveSampleId(sampleId);
     setActiveRecentId(null);
     const group = sample.buildGroup();
@@ -245,6 +250,7 @@ export default function App() {
     async (file: File) => {
       setIsLoading(true);
       setErrorBanner(null);
+      setInfoBanner(null);
       const ext = file.name.split('.').pop()?.toUpperCase() || '';
       setLoadingMessage(
         ext.startsWith('BLEND')
@@ -261,7 +267,37 @@ export default function App() {
       );
 
       try {
-        const { group, stats } = await load3DFile(file);
+        const { group, stats, wasOptimized, originalTriangles } = await load3DFile(
+          file,
+          (pct, stage) => {
+            if (stage === 'scan') {
+              setLoadingMessage(
+                t(
+                  language,
+                  `${file.name} taranıyor... (%${pct})`,
+                  `Scanning ${file.name}... (${pct}%)`
+                )
+              );
+            } else if (stage === 'optimize') {
+              setLoadingMessage(
+                t(
+                  language,
+                  `${file.name} mobil bellek için optimize ediliyor... (%${pct})`,
+                  `Optimizing ${file.name} for mobile memory... (${pct}%)`
+                )
+              );
+            } else {
+              setLoadingMessage(
+                t(
+                  language,
+                  `${file.name} yükleniyor... (%${pct})`,
+                  `Loading ${file.name}... (${pct}%)`
+                )
+              );
+            }
+          }
+        );
+
         const nextMaterial: MaterialSettings = {
           ...materialSettings,
           useOriginalMaterials: true,
@@ -278,6 +314,22 @@ export default function App() {
         setIsSelectingBase(false);
         setMaterialSettings(nextMaterial);
 
+        if (wasOptimized && originalTriangles) {
+          const numLocale = language === 'en' ? 'en-US' : 'tr-TR';
+          setInfoBanner(
+            t(
+              language,
+              `Bellek koruması aktif: ${file.name} (${originalTriangles.toLocaleString(numLocale)} üçgen → ${stats.triangleCount.toLocaleString(numLocale)} üçgen) Safari sıfırlamasını önlemek için kayıpsıza yakın optimize edildi.`,
+              `Memory guard active: ${file.name} (${originalTriangles.toLocaleString(numLocale)} tris → ${stats.triangleCount.toLocaleString(numLocale)} tris) was optimized to prevent Safari resets.`
+            )
+          );
+        }
+
+        // For large files (>18 MB), cache compact indexed geometry (~2-4 MB) instead of copying 62 MB raw STL into iOS IndexedDB
+        const useCompact = shouldUseCompactBlob(file.size);
+        const blobToSave: Blob | null = useCompact ? serializeCompactMeshBlob(group) : file;
+        const blobKind: RecentWorkMeta['blobKind'] = useCompact && blobToSave ? 'compact_mesh' : 'raw';
+
         const meta: RecentWorkMeta = {
           id: entryId,
           fileName: file.name,
@@ -290,14 +342,16 @@ export default function App() {
           sourceType: 'file',
           sampleId: null,
           thumbnailDataUrl: null,
+          blobKind,
+          originalTriangles: originalTriangles ?? stats.triangleCount,
+          wasOptimized: Boolean(wasOptimized),
           materialSettings: nextMaterial,
           lightingSettings,
           transformSettings: DEFAULT_TRANSFORM,
           moldSettings,
         };
 
-        // Pass native File blob directly to IndexedDB to avoid extra heap allocation
-        saveRecentFileEntry(meta, file).then((nextList) => {
+        saveRecentFileEntry(meta, blobToSave).then((nextList) => {
           setRecentFiles(nextList);
           scheduleThumbnailCapture(entryId);
         });
@@ -357,7 +411,27 @@ export default function App() {
           return;
         }
 
-        const { group, stats } = await load3DFile(storedFile);
+        let group: THREE.Group;
+        let stats: ModelStats;
+
+        if (entry.blobKind === 'compact_mesh') {
+          const parsedGroup = await parseCompactMeshBlob(storedFile, entry.fileName);
+          if (!parsedGroup) {
+            throw new Error(
+              t(
+                language,
+                'Kayıtlı optimize model verisi okunamadı. Dosyayı yeniden yükleyin.',
+                'Could not read cached optimized model data. Please re-import the file.'
+              )
+            );
+          }
+          group = parsedGroup;
+          stats = computeGroupStats(group, entry.fileName, entry.fileFormat, entry.fileSizeLabel);
+        } else {
+          const res = await load3DFile(storedFile);
+          group = res.group;
+          stats = res.stats;
+        }
 
         isRestoringRecentRef.current = true;
         setActiveSampleId(null);
@@ -810,6 +884,24 @@ export default function App() {
                   className="text-red-300 hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {infoBanner && !errorBanner && (
+            <div className="absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-20 max-w-lg w-full px-4">
+              <div className="flex items-start justify-between gap-3 p-3 rounded-xl bg-amber-950/92 border border-amber-500/40 text-amber-100 text-[11px] shadow-xl">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{infoBanner}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInfoBanner(null)}
+                  className="text-amber-300 hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>

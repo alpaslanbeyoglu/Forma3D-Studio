@@ -8,6 +8,7 @@ import { TDSLoader } from 'three/examples/jsm/loaders/TDSLoader.js';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { ModelStats, SubMeshInfo } from '../types/studio';
 import { parseBlendFile } from './blendParser';
+import { loadOptimizedBinaryStl } from './stlOptimizedLoader';
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -107,12 +108,51 @@ export function computeGroupStats(
   };
 }
 
+export interface Load3DFileResult {
+  group: THREE.Group;
+  stats: ModelStats;
+  wasOptimized?: boolean;
+  originalTriangles?: number;
+}
+
 export async function load3DFile(
-  file: File
-): Promise<{ group: THREE.Group; stats: ModelStats }> {
+  file: File,
+  onProgress?: (pct: number, stage: string) => void
+): Promise<Load3DFileResult> {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
-  const buffer = await file.arrayBuffer();
   const fileSizeStr = formatBytes(file.size);
+
+  // Fast streaming path for binary STL BEFORE ever allocating file.arrayBuffer()
+  // (Crucial for 40–100 MB STLs like 62.4 MB gozluk.stl on iPhone Safari!)
+  if (ext === 'stl') {
+    const optResult = await loadOptimizedBinaryStl(file, onProgress);
+    if (optResult) {
+      const stlMat = new THREE.MeshPhysicalMaterial({
+        name: 'STL_Orijinal_Yuzey',
+        color: optResult.hasVertexColors ? 0xffffff : 0xb8c2cc,
+        vertexColors: optResult.hasVertexColors,
+        roughness: 0.32,
+        metalness: 0.78,
+        clearcoat: 0.15,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(optResult.geometry, stlMat);
+      mesh.userData.originalMaterial = stlMat.clone();
+      mesh.name = file.name.replace(/\.stl$/i, '') || 'STL_Katmani';
+      const group = new THREE.Group();
+      group.add(mesh);
+
+      const stats = computeGroupStats(group, file.name, 'STL', fileSizeStr);
+      return {
+        group,
+        stats,
+        wasOptimized: optResult.wasOptimized,
+        originalTriangles: optResult.originalTriangles,
+      };
+    }
+  }
+
+  const buffer = await file.arrayBuffer();
 
   // Detect .blend / .blend1 / .blend2 or Blender binary/compressed magic bytes
   const headerBytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 16));

@@ -316,9 +316,9 @@ export async function generateStreamingUsdz(
   }
 
   // Adaptive precision & texture cap for large models to keep RAM/file size safe on mobile Safari
-  const isHeavyModel = totalTriangles > 150_000;
-  const isUltraHeavy = totalTriangles > 400_000;
-  const coordDecimals = isUltraHeavy ? 3 : isHeavyModel ? 4 : 5;
+  const isHeavyModel = totalTriangles > 90_000;
+  const isUltraHeavy = totalTriangles > 220_000;
+  const coordDecimals = isUltraHeavy ? 3 : isHeavyModel ? 3 : 5;
   const maxTextureSize = isHeavyModel ? 512 : 1024;
 
   // Compute global floor offset (minY) in final exported space
@@ -515,11 +515,22 @@ export async function generateStreamingUsdz(
       writer.write(`\t\t\t\tbool doubleSided = 1\n`);
     }
 
-    // 1. faceVertexCounts
+    // 1. faceVertexCounts (batched chunks for speed & low GC)
     writer.write(`\t\t\t\tint[] faceVertexCounts = [`);
-    for (let t = 0; t < triCount; t++) {
-      writer.write(t === 0 ? '3' : ',3');
-      if ((t & 16383) === 16383) await yieldToMain();
+    if (triCount > 0) {
+      writer.write('3');
+      let remaining = triCount - 1;
+      const chunk256 = ',3'.repeat(256);
+      let written = 1;
+      while (remaining >= 256) {
+        writer.write(chunk256);
+        remaining -= 256;
+        written += 256;
+        if ((written & 32767) === 0) await yieldToMain();
+      }
+      if (remaining > 0) {
+        writer.write(',3'.repeat(remaining));
+      }
     }
     writer.write(`]\n`);
 

@@ -617,8 +617,20 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       };
 
       try {
-        // Render right before toBlob() in the same turn (safe with preserveDrawingBuffer: false)
+        // Render right before capture (safe with preserveDrawingBuffer: false)
         renderer.render(scene, camera);
+
+        const isMobileTouch =
+          /iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
+          (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+        // On mobile Safari (especially with large STLs), skip full Retina PNG allocation
+        // and directly capture a safe max-1280px JPEG to prevent WebContent Jetsam resets.
+        if (isMobileTouch && (canvas.width * canvas.height > 900_000)) {
+          fallbackDownscaledJpeg();
+          return;
+        }
+
         canvas.toBlob((blob) => {
           if (blob) {
             finalizeBlob(blob, 'png');
@@ -704,6 +716,23 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     modelGroup.position.set(-center.x * normScale, -center.y * normScale, -center.z * normScale);
     modelGroup.scale.setScalar(normScale);
 
+    const isMobileTouch =
+      /iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+    let totalTris = 0;
+    modelGroup.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const g = (child as THREE.Mesh).geometry;
+        if (g?.attributes?.position) {
+          totalTris += g.index
+            ? Math.floor(g.index.count / 3)
+            : Math.floor(g.attributes.position.count / 3);
+        }
+      }
+    });
+    const allowMeshCastShadow = isMobileTouch ? totalTris <= 80_000 : totalTris <= 300_000;
+
     modelGroup.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
@@ -712,8 +741,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             ? mesh.material.map((m) => m.clone())
             : mesh.material.clone();
         }
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
+        mesh.castShadow = allowMeshCastShadow;
+        mesh.receiveShadow = allowMeshCastShadow;
       }
     });
 
