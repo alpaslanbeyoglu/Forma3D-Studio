@@ -1,9 +1,26 @@
 import * as THREE from 'three';
-import { USDZExporter } from 'three/examples/jsm/exporters/USDZExporter.js';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { MaterialSettings, UsdzExportOptions } from '../types/studio';
 import { ensureGeometryAttributes, getProceduralSurfaceTexture } from './proceduralTextures';
+import { generateStreamingUsdz } from './usdzStreamingWriter';
+
+function disposeExportGroup(group: THREE.Group): void {
+  const disposedMaterials = new Set<THREE.Material>();
+  group.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      mesh.geometry?.dispose();
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (m && !disposedMaterials.has(m)) {
+          disposedMaterials.add(m);
+          m.dispose();
+        }
+      }
+    }
+  });
+}
 
 function prepareCleanExportGroup(
   sourceGroup: THREE.Group,
@@ -29,7 +46,7 @@ function prepareCleanExportGroup(
       const srcMesh = child as THREE.Mesh;
       const clonedGeo = srcMesh.geometry.clone();
 
-      // Bake mesh world matrix into geometry so USDZ coordinates are exact and self-contained
+      // Bake mesh world matrix into geometry so coordinates are exact and self-contained
       clonedGeo.applyMatrix4(srcMesh.matrixWorld);
       if (unitMultiplier !== 1.0) {
         clonedGeo.scale(unitMultiplier, unitMultiplier, unitMultiplier);
@@ -74,6 +91,7 @@ function prepareCleanExportGroup(
 
       if (materialSettings.flatShading && clonedGeo.index) {
         const nonIndexed = clonedGeo.toNonIndexed();
+        clonedGeo.dispose(); // Free original clone immediately
         nonIndexed.computeVertexNormals();
         ensureGeometryAttributes(nonIndexed);
         const cleanMesh = new THREE.Mesh(nonIndexed, buildExportMaterial());
@@ -82,7 +100,9 @@ function prepareCleanExportGroup(
           `_${meshIndex}`;
         exportRoot.add(cleanMesh);
       } else {
-        clonedGeo.computeVertexNormals();
+        if (!clonedGeo.attributes.normal) {
+          clonedGeo.computeVertexNormals();
+        }
         ensureGeometryAttributes(clonedGeo);
 
         const cleanMesh = new THREE.Mesh(clonedGeo, buildExportMaterial());
@@ -112,30 +132,16 @@ function prepareCleanExportGroup(
 }
 
 /**
- * Generates a .usdz binary buffer and returns both a downloadable Blob URL and byte size.
+ * Generates a .usdz package using the low-memory chunked streaming writer so large/high-poly
+ * models export cleanly on desktop and iOS Safari without crashing or resetting the page.
  */
 export async function generateUsdzPackage(
   sourceGroup: THREE.Group,
   materialSettings: MaterialSettings,
-  options: UsdzExportOptions
+  options: UsdzExportOptions,
+  onProgress?: (percent: number, stage: string) => void
 ): Promise<{ blobUrl: string; fileName: string; byteSize: number }> {
-  const cleanGroup = prepareCleanExportGroup(sourceGroup, materialSettings, options);
-  const exporter = new USDZExporter();
-
-  const arrayBuffer = await exporter.parseAsync(cleanGroup);
-  const blob = new Blob([arrayBuffer], { type: 'model/vnd.usdz+zip' });
-  const blobUrl = URL.createObjectURL(blob);
-
-  const sanitizedBase = options.fileName
-    .replace(/\.(blend|stl|obj|glb|gltf|usdz)$/i, '')
-    .trim();
-  const finalName = `${sanitizedBase || 'model'}.usdz`;
-
-  return {
-    blobUrl,
-    fileName: finalName,
-    byteSize: arrayBuffer.byteLength,
-  };
+  return generateStreamingUsdz(sourceGroup, materialSettings, options, onProgress);
 }
 
 /**
@@ -153,11 +159,11 @@ export function exportToBinaryStl(sourceGroup: THREE.Group, baseFileName: string
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 /**
- * Exports the current model with PBR materials as Binary .GLB
+ * Exports the current model with PBR materials as Binary .GLB (disposing temp clones after export)
  */
 export function exportToGlb(
   sourceGroup: THREE.Group,
@@ -175,6 +181,7 @@ export function exportToGlb(
     exporter.parse(
       cleanGroup,
       (result) => {
+        disposeExportGroup(cleanGroup);
         if (result instanceof ArrayBuffer) {
           const blob = new Blob([result], { type: 'model/gltf-binary' });
           const url = URL.createObjectURL(blob);
@@ -185,13 +192,16 @@ export function exportToGlb(
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 3000);
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
           resolve();
         } else {
           reject(new Error('GLB dışa aktarma beklenmeyen çıktı üretti.'));
         }
       },
-      (err) => reject(err),
+      (err) => {
+        disposeExportGroup(cleanGroup);
+        reject(err);
+      },
       { binary: true }
     );
   });

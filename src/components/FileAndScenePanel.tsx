@@ -1,12 +1,15 @@
 import React, { useRef } from 'react';
 import {
+  ArrowDownToLine,
   Download,
   Eye,
   EyeOff,
   FileUp,
+  FlipVertical2,
   Layers,
   RotateCcw,
   Sliders,
+  Wand2,
   X,
 } from 'lucide-react';
 import { ModelStats, TransformSettings } from '../types/studio';
@@ -18,6 +21,11 @@ interface FileAndScenePanelProps {
   modelStats: ModelStats;
   activeSampleId: string | null;
   transformSettings: TransformSettings;
+  isSelectingBase: boolean;
+  onToggleSelectingBase: (active: boolean) => void;
+  onAutoSelectBase: () => void;
+  onFlipBase: () => void;
+  onClearBase: () => void;
   onSelectFile: (file: File) => void;
   onSelectSample: (sampleId: string) => void;
   onToggleSubMeshVisibility: (subMeshId: string) => void;
@@ -31,6 +39,11 @@ export const FileAndScenePanel: React.FC<FileAndScenePanelProps> = ({
   modelStats,
   activeSampleId,
   transformSettings,
+  isSelectingBase,
+  onToggleSelectingBase,
+  onAutoSelectBase,
+  onFlipBase,
+  onClearBase,
   onSelectFile,
   onSelectSample,
   onToggleSubMeshVisibility,
@@ -285,6 +298,83 @@ export const FileAndScenePanel: React.FC<FileAndScenePanelProps> = ({
         </div>
 
         <div className="space-y-3">
+          {/* Base Face Selection Controls */}
+          <div className="p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-slate-300">
+                {t(language, 'Taban Yüzeyi Seçimi', 'Base Face Alignment')}
+              </span>
+              {transformSettings.baseQuaternion && (
+                <button
+                  type="button"
+                  onClick={onClearBase}
+                  className="text-[10px] font-medium text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer"
+                >
+                  {t(language, 'Tabanı Sıfırla', 'Reset Base')}
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onToggleSelectingBase(!isSelectingBase)}
+              className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                isSelectingBase
+                  ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                  : 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-300'
+              }`}
+            >
+              <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {isSelectingBase
+                  ? t(language, 'Seçim Modu Aktif — Yüzeye Tıklayın', 'Picking Active — Click a Face')
+                  : t(language, 'Yüzeyden Taban Seç', 'Select Base Face')}
+              </span>
+            </button>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={onAutoSelectBase}
+                className="py-1.5 px-2 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                title={t(
+                  language,
+                  'Modelin en geniş düz yüzeyini otomatik taban yapar',
+                  'Automatically sets the largest flat face as the base'
+                )}
+              >
+                <Wand2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                <span>{t(language, 'En Geniş Yüzey', 'Auto Flat')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onFlipBase}
+                className="py-1.5 px-2 rounded-md bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                title={t(
+                  language,
+                  'Modeli 180° ters çevirerek karşı yüzeyine oturtur',
+                  'Flip model 180° upside down onto its opposite side'
+                )}
+              >
+                <FlipVertical2 className="w-3 h-3 text-amber-400 shrink-0" />
+                <span>{t(language, '180° Ters Çevir', 'Flip 180°')}</span>
+              </button>
+            </div>
+
+            {transformSettings.baseQuaternion && (
+              <div className="text-[10px] text-emerald-300/90 flex items-center gap-1.5 pt-0.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                <span>
+                  {t(
+                    language,
+                    'Seçili özel taban stüdyo zeminine hizalandı',
+                    'Custom base face aligned to studio floor'
+                  )}
+                </span>
+              </div>
+            )}
+          </div>
+
           <div>
             <div className="flex justify-between text-xs mb-1">
               <span className="text-slate-400">

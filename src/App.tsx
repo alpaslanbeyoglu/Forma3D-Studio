@@ -37,12 +37,15 @@ import { FileAndScenePanel } from './components/FileAndScenePanel';
 import { MaterialAndLightingInspector } from './components/MaterialAndLightingInspector';
 import { UsdzExportModal } from './components/UsdzExportModal';
 
+import { computeFlippedBaseQuaternion } from './utils/baseSelector';
+
 const DEFAULT_TRANSFORM: TransformSettings = {
   scale: 1.0,
   rotationX: 0,
   rotationY: 0,
   rotationZ: 0,
   alignToFloor: true,
+  baseQuaternion: null,
 };
 
 type MobileSheetType = 'none' | 'file' | 'material' | 'lighting' | 'mold';
@@ -95,8 +98,10 @@ export default function App() {
   const [loadingMessage, setLoadingMessage] = useState('Model hazırlanıyor...');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [isSelectingBase, setIsSelectingBase] = useState(false);
 
   const captureScreenshotRef = useRef<(() => void) | null>(null);
+  const autoSelectBaseRef = useRef<(() => boolean) | null>(null);
   const headerFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const toggleLanguage = () => {
@@ -130,6 +135,7 @@ export default function App() {
     setModelGroup(group);
     setModelStats(stats);
     setTransformSettings(DEFAULT_TRANSFORM);
+    setIsSelectingBase(false);
     setMaterialSettings((prev) => ({
       ...prev,
       useOriginalMaterials: true,
@@ -189,6 +195,7 @@ export default function App() {
         setModelGroup(group);
         setModelStats(stats);
         setTransformSettings(DEFAULT_TRANSFORM);
+        setIsSelectingBase(false);
         setMaterialSettings((prev) => ({
           ...prev,
           useOriginalMaterials: true,
@@ -237,6 +244,7 @@ export default function App() {
       setModelGroup(parsed.group);
       setModelStats(stats);
       setTransformSettings(DEFAULT_TRANSFORM);
+      setIsSelectingBase(false);
       setMaterialSettings((prev) => ({
         ...prev,
         useOriginalMaterials: true,
@@ -345,6 +353,47 @@ export default function App() {
     },
     []
   );
+
+  const handleSelectBaseQuaternion = useCallback(
+    (quat: [number, number, number, number]) => {
+      setTransformSettings((prev) => ({
+        ...prev,
+        baseQuaternion: quat,
+        rotationX: 0,
+        rotationY: 0,
+        rotationZ: 0,
+        alignToFloor: true,
+      }));
+      setIsSelectingBase(false);
+    },
+    []
+  );
+
+  const handleAutoSelectBase = useCallback(() => {
+    autoSelectBaseRef.current?.();
+  }, []);
+
+  const handleFlipBase = useCallback(() => {
+    setTransformSettings((prev) => ({
+      ...prev,
+      baseQuaternion: computeFlippedBaseQuaternion(prev),
+      rotationX: 0,
+      rotationY: 0,
+      rotationZ: 0,
+      alignToFloor: true,
+    }));
+  }, []);
+
+  const handleClearBase = useCallback(() => {
+    setTransformSettings((prev) => ({
+      ...prev,
+      baseQuaternion: null,
+      rotationX: 0,
+      rotationY: 0,
+      rotationZ: 0,
+    }));
+    setIsSelectingBase(false);
+  }, []);
 
   return (
     <div className="app-viewport-shell flex flex-col overflow-hidden bg-[#0B0D11] text-[#F1F5F9]">
@@ -498,11 +547,19 @@ export default function App() {
             modelStats={modelStats}
             activeSampleId={activeSampleId}
             transformSettings={transformSettings}
+            isSelectingBase={isSelectingBase}
+            onToggleSelectingBase={setIsSelectingBase}
+            onAutoSelectBase={handleAutoSelectBase}
+            onFlipBase={handleFlipBase}
+            onClearBase={handleClearBase}
             onSelectFile={handleFileLoad}
             onSelectSample={handleSelectSample}
             onToggleSubMeshVisibility={handleToggleSubMeshVisibility}
             onUpdateTransform={handleUpdateTransform}
-            onResetTransform={() => setTransformSettings(DEFAULT_TRANSFORM)}
+            onResetTransform={() => {
+              setTransformSettings(DEFAULT_TRANSFORM);
+              setIsSelectingBase(false);
+            }}
           />
         </div>
 
@@ -536,10 +593,14 @@ export default function App() {
             onUpdateLighting={handleUpdateLighting}
             onUpdateMaterial={handleUpdateMaterial}
             onMoldGroupCreated={handleMoldGroupCreated}
+            isSelectingBase={isSelectingBase}
+            onToggleSelectingBase={setIsSelectingBase}
+            onSelectBaseQuaternion={handleSelectBaseQuaternion}
             onFileDrop={handleFileLoad}
             isLoading={isLoading}
             loadingMessage={loadingMessage}
             captureScreenshotRef={captureScreenshotRef}
+            autoSelectBaseRef={autoSelectBaseRef}
           />
         </main>
 
@@ -597,6 +658,17 @@ export default function App() {
                   modelStats={modelStats}
                   activeSampleId={activeSampleId}
                   transformSettings={transformSettings}
+                  isSelectingBase={isSelectingBase}
+                  onToggleSelectingBase={(active) => {
+                    setIsSelectingBase(active);
+                    if (active) setMobileSheet('none');
+                  }}
+                  onAutoSelectBase={() => {
+                    handleAutoSelectBase();
+                    setMobileSheet('none');
+                  }}
+                  onFlipBase={handleFlipBase}
+                  onClearBase={handleClearBase}
                   onSelectFile={(file) => {
                     handleFileLoad(file);
                     setMobileSheet('none');
@@ -607,7 +679,10 @@ export default function App() {
                   }}
                   onToggleSubMeshVisibility={handleToggleSubMeshVisibility}
                   onUpdateTransform={handleUpdateTransform}
-                  onResetTransform={() => setTransformSettings(DEFAULT_TRANSFORM)}
+                  onResetTransform={() => {
+                    setTransformSettings(DEFAULT_TRANSFORM);
+                    setIsSelectingBase(false);
+                  }}
                   onClose={() => setMobileSheet('none')}
                 />
               ) : (

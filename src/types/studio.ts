@@ -82,6 +82,7 @@ export interface TransformSettings {
   rotationY: number;
   rotationZ: number;
   alignToFloor: boolean;
+  baseQuaternion: [number, number, number, number] | null;
 }
 
 export interface UsdzExportOptions {

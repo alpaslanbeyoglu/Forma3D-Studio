@@ -49,12 +49,24 @@ export const UsdzExportModal: React.FC<UsdzExportModalProps> = ({
   });
 
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportStage, setExportStage] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
   const [usdzResult, setUsdzResult] = useState<{
     blobUrl: string;
     fileName: string;
     byteSize: number;
   } | null>(null);
+
+  // Revoke previous Blob URLs cleanly to prevent memory leaks
+  useEffect(() => {
+    const currentUrl = usdzResult?.blobUrl;
+    return () => {
+      if (currentUrl) {
+        setTimeout(() => URL.revokeObjectURL(currentUrl), 4000);
+      }
+    };
+  }, [usdzResult?.blobUrl]);
 
   useEffect(() => {
     const clean = modelStats.fileName
@@ -63,30 +75,44 @@ export const UsdzExportModal: React.FC<UsdzExportModalProps> = ({
     setOptions((prev) => ({ ...prev, fileName: clean || 'forma3d_model' }));
     setUsdzResult(null);
     setExportError(null);
+    setExportProgress(0);
+    setExportStage('');
   }, [modelStats.fileName, isOpen]);
 
   if (!isOpen) return null;
 
   const handleGenerateUsdz = async () => {
-    if (!modelGroup) return;
+    if (!modelGroup || isExporting) return;
     setIsExporting(true);
     setExportError(null);
+    setExportProgress(0);
+    setExportStage('preparing');
 
     try {
       const res = await generateUsdzPackage(
         modelGroup,
         materialSettings,
-        options
+        options,
+        (percent, stage) => {
+          setExportProgress(percent);
+          setExportStage(stage);
+        }
       );
       setUsdzResult(res);
 
-      // Trigger direct download
-      const a = document.createElement('a');
-      a.href = res.blobUrl;
-      a.download = res.fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      // Avoid synthetic anchor click on iOS Safari (can reload/reset tabs for large USDZ blobs);
+      // iOS users use the direct AR / Download button right below.
+      const isIosDevice =
+        /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      if (!isIosDevice) {
+        const a = document.createElement('a');
+        a.href = res.blobUrl;
+        a.download = res.fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
     } catch (err) {
       setExportError(
         err instanceof Error
@@ -101,6 +127,15 @@ export const UsdzExportModal: React.FC<UsdzExportModalProps> = ({
       setIsExporting(false);
     }
   };
+
+  const stageLabel =
+    exportStage === 'textures'
+      ? t(language, 'Dokular optimize ediliyor...', 'Optimizing textures...')
+      : exportStage === 'geometry'
+        ? t(language, '3B geometri akışla yazılıyor...', 'Streaming 3D geometry...')
+        : exportStage === 'packaging'
+          ? t(language, 'USDZ arşivi hizalanıp paketleniyor...', 'Aligning & packaging USDZ...')
+          : t(language, 'Model hazırlanıyor...', 'Preparing model...');
 
   const formatByteSize = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
@@ -315,6 +350,21 @@ export const UsdzExportModal: React.FC<UsdzExportModalProps> = ({
             </div>
           )}
 
+          {isExporting && (
+            <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-amber-500/30 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-amber-300 font-medium">{stageLabel}</span>
+                <span className="font-mono-tabular text-slate-300">%{exportProgress}</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-amber-500 transition-all duration-150"
+                  style={{ width: `${Math.max(4, exportProgress)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {/* Primary USDZ Action & Secondary Formats */}
           <div className="pt-2 space-y-2.5">
             <button
@@ -326,11 +376,7 @@ export const UsdzExportModal: React.FC<UsdzExportModalProps> = ({
               <Download className="w-4 h-4" />
               <span>
                 {isExporting
-                  ? t(
-                      language,
-                      '.USDZ Paketi Derleniyor...',
-                      'Compiling .USDZ Package...'
-                    )
+                  ? `${t(language, '.USDZ Paketi Derleniyor...', 'Compiling .USDZ Package...')} (%${exportProgress})`
                   : t(
                       language,
                       '.USDZ Formatında Dışa Aktar',

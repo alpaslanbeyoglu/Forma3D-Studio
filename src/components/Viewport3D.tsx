@@ -11,10 +11,19 @@ import {
 } from '../types/studio';
 import { getProceduralSurfaceTexture } from '../utils/proceduralTextures';
 import { createMoldGroup } from '../utils/moldGenerator';
+import {
+  buildCoplanarOverlayGeometry,
+  computeBaseAlignQuaternion,
+  computeHitWorldNormal,
+  computeHolderQuaternion,
+  findLargestFlatBaseNormal,
+} from '../utils/baseSelector';
 import { Language, t } from '../utils/i18n';
 import {
+  ArrowDownToLine,
   Box,
   Compass,
+  Crosshair,
   Eye,
   Grid,
   Maximize2,
@@ -22,6 +31,8 @@ import {
   Sparkles,
   Sun,
   Upload,
+  Wand2,
+  X,
 } from 'lucide-react';
 
 interface Viewport3DProps {
@@ -38,11 +49,23 @@ interface Viewport3DProps {
     partAGroup: THREE.Group;
     partBGroup: THREE.Group;
   }) => void;
+  isSelectingBase: boolean;
+  onToggleSelectingBase: (active: boolean) => void;
+  onSelectBaseQuaternion: (quat: [number, number, number, number]) => void;
   onFileDrop: (file: File) => void;
   isLoading: boolean;
   loadingMessage: string;
   captureScreenshotRef: React.MutableRefObject<(() => void) | null>;
+  autoSelectBaseRef?: React.MutableRefObject<(() => boolean) | null>;
 }
+
+const _raycaster = new THREE.Raycaster();
+const _pointerNdc = new THREE.Vector2();
+const _hitNormal = new THREE.Vector3();
+const _zAxis = new THREE.Vector3(0, 0, 1);
+const _previewQuat = new THREE.Quaternion();
+const _scratchBox = new THREE.Box3();
+const _tempNormal = new THREE.Vector3();
 
 function sphericalToCartesian(
   azimuthDeg: number,
@@ -67,10 +90,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   onUpdateLighting,
   onUpdateMaterial,
   onMoldGroupCreated,
+  isSelectingBase,
+  onToggleSelectingBase,
+  onSelectBaseQuaternion,
   onFileDrop,
   isLoading,
   loadingMessage,
   captureScreenshotRef,
+  autoSelectBaseRef,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -79,6 +106,23 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelHolderRef = useRef<THREE.Group | null>(null);
   const moldHolderRef = useRef<THREE.Group | null>(null);
+
+  // Base face selection preview refs
+  const basePreviewGroupRef = useRef<THREE.Group | null>(null);
+  const coplanarOverlayMeshRef = useRef<THREE.Mesh | null>(null);
+  const discIndicatorGroupRef = useRef<THREE.Group | null>(null);
+  const isSelectingBaseRef = useRef(isSelectingBase);
+  const onToggleSelectingBaseRef = useRef(onToggleSelectingBase);
+  const onSelectBaseQuaternionRef = useRef(onSelectBaseQuaternion);
+  const transformSettingsRef = useRef(transformSettings);
+  const modelGroupRef = useRef(modelGroup);
+  const moldSettingsRef = useRef(moldSettings);
+  const prevModelGroupRef = useRef<THREE.Group | null>(null);
+
+  // Smooth quaternion transition refs
+  const targetHolderQuatRef = useRef<THREE.Quaternion | null>(null);
+  const rebuildMoldRef = useRef<(() => void) | null>(null);
+  const alignHolderToFloorRef = useRef<(() => void) | null>(null);
 
   const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
   const fillLightRef = useRef<THREE.DirectionalLight | null>(null);
@@ -97,7 +141,27 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
   const [webglLost, setWebglLost] = useState(false);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [hasHoverFace, setHasHoverFace] = useState(false);
   const [activeCameraPreset, setActiveCameraPreset] = useState<CameraPresetView>('perspective');
+
+  useEffect(() => {
+    isSelectingBaseRef.current = isSelectingBase;
+  }, [isSelectingBase]);
+  useEffect(() => {
+    onToggleSelectingBaseRef.current = onToggleSelectingBase;
+  }, [onToggleSelectingBase]);
+  useEffect(() => {
+    onSelectBaseQuaternionRef.current = onSelectBaseQuaternion;
+  }, [onSelectBaseQuaternion]);
+  useEffect(() => {
+    transformSettingsRef.current = transformSettings;
+  }, [transformSettings]);
+  useEffect(() => {
+    modelGroupRef.current = modelGroup;
+  }, [modelGroup]);
+  useEffect(() => {
+    moldSettingsRef.current = moldSettings;
+  }, [moldSettings]);
 
   const getPortraitDistanceFactor = useCallback(() => {
     const container = containerRef.current;
@@ -260,6 +324,77 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     scene.add(moldHolder);
     moldHolderRef.current = moldHolder;
 
+    // Base Selection Preview Group (coplanar face patch + normal arrow disc)
+    const basePreviewGroup = new THREE.Group();
+    basePreviewGroup.visible = false;
+    scene.add(basePreviewGroup);
+    basePreviewGroupRef.current = basePreviewGroup;
+
+    const coplanarMat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const coplanarMesh = new THREE.Mesh(new THREE.BufferGeometry(), coplanarMat);
+    coplanarMesh.matrixAutoUpdate = false;
+    coplanarMesh.renderOrder = 20;
+    basePreviewGroup.add(coplanarMesh);
+    coplanarOverlayMeshRef.current = coplanarMesh;
+
+    const discGroup = new THREE.Group();
+    const discMat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.25,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    const discMesh = new THREE.Mesh(new THREE.CircleGeometry(0.32, 32), discMat);
+    discMesh.renderOrder = 21;
+    discGroup.add(discMesh);
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.95,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    const ringMesh = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.33, 32), ringMat);
+    ringMesh.renderOrder = 22;
+    discGroup.add(ringMesh);
+
+    // Normal arrow shaft + cone pointing along local +Z (will align to hit world normal)
+    const arrowMat = new THREE.MeshBasicMaterial({
+      color: 0x34d399,
+      depthTest: true,
+    });
+    const shaftMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.55, 12), arrowMat);
+    shaftMesh.rotation.x = Math.PI / 2;
+    shaftMesh.position.z = 0.275;
+    shaftMesh.renderOrder = 23;
+    discGroup.add(shaftMesh);
+
+    const coneMesh = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.2, 16), arrowMat);
+    coneMesh.rotation.x = Math.PI / 2;
+    coneMesh.position.z = 0.62;
+    coneMesh.renderOrder = 23;
+    discGroup.add(coneMesh);
+
+    basePreviewGroup.add(discGroup);
+    discIndicatorGroupRef.current = discGroup;
+
     // Shared PBR Material
     const sharedMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color(materialSettings.color),
@@ -277,18 +412,39 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
     // Animation loop
     let animFrameId = 0;
+    let lastTime = performance.now();
     const animate = () => {
       animFrameId = requestAnimationFrame(animate);
+      const now = performance.now();
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
 
       if (targetCamPosRef.current && targetLookAtRef.current) {
-        camera.position.lerp(targetCamPosRef.current, 0.12);
-        controls.target.lerp(targetLookAtRef.current, 0.12);
+        const camAlpha = 1 - Math.exp(-8 * dt);
+        camera.position.lerp(targetCamPosRef.current, camAlpha);
+        controls.target.lerp(targetLookAtRef.current, camAlpha);
         if (
           camera.position.distanceTo(targetCamPosRef.current) < 0.02 &&
           controls.target.distanceTo(targetLookAtRef.current) < 0.02
         ) {
           targetCamPosRef.current = null;
           targetLookAtRef.current = null;
+        }
+      }
+
+      if (targetHolderQuatRef.current && modelHolderRef.current) {
+        const holder = modelHolderRef.current;
+        const slerpAlpha = 1 - Math.exp(-11 * dt);
+        holder.quaternion.slerp(targetHolderQuatRef.current, slerpAlpha);
+        alignHolderToFloorRef.current?.();
+
+        if (holder.quaternion.angleTo(targetHolderQuatRef.current) < 0.0025) {
+          holder.quaternion.copy(targetHolderQuatRef.current);
+          targetHolderQuatRef.current = null;
+          alignHolderToFloorRef.current?.();
+          if (moldSettingsRef.current.enabled) {
+            rebuildMoldRef.current?.();
+          }
         }
       }
 
@@ -315,6 +471,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       resizeObserver.disconnect();
       canvasEl.removeEventListener('webglcontextlost', handleContextLost);
       canvasEl.removeEventListener('webglcontextrestored', handleContextRestored);
+      coplanarMesh.geometry.dispose();
+      coplanarMat.dispose();
+      discMesh.geometry.dispose();
+      discMat.dispose();
+      ringMesh.geometry.dispose();
+      ringMat.dispose();
+      shaftMesh.geometry.dispose();
+      coneMesh.geometry.dispose();
+      arrowMat.dispose();
       controls.dispose();
       renderer.dispose();
       envTarget.dispose();
@@ -385,57 +550,21 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     onMoldGroupCreatedRef.current = onMoldGroupCreated;
   }, [onMoldGroupCreated]);
 
-  // Re-generate silicone mold geometry when modelGroup or moldSettings change
-  useEffect(() => {
-    const moldHolder = moldHolderRef.current;
-    if (!moldHolder) return;
-
-    moldHolder.clear();
-
-    if (!modelGroup || !moldSettings.enabled) {
-      if (onMoldGroupCreatedRef.current) {
-        onMoldGroupCreatedRef.current({
-          moldGroup: new THREE.Group(),
-          partAGroup: new THREE.Group(),
-          partBGroup: new THREE.Group(),
-        });
-      }
-      return;
-    }
-
-    const { moldGroup, partAGroup, partBGroup } = createMoldGroup(
-      modelGroup,
-      moldSettings
-    );
-
-    moldHolder.add(moldGroup);
-
-    if (onMoldGroupCreatedRef.current) {
-      onMoldGroupCreatedRef.current({ moldGroup, partAGroup, partBGroup });
-    }
-  }, [modelGroup, moldSettings]);
-
-  // Apply transform settings (scale, rotation, floor alignment)
-  useEffect(() => {
+  // Floor alignment helper (used on transform changes and smooth base transitions)
+  const alignHolderToFloor = useCallback(() => {
     const holder = modelHolderRef.current;
     const grid = gridHelperRef.current;
     const shadowPlane = shadowPlaneRef.current;
     const axes = axesHelperRef.current;
     if (!holder) return;
 
-    holder.scale.setScalar(transformSettings.scale);
-    holder.rotation.set(
-      THREE.MathUtils.degToRad(transformSettings.rotationX),
-      THREE.MathUtils.degToRad(transformSettings.rotationY),
-      THREE.MathUtils.degToRad(transformSettings.rotationZ)
-    );
     holder.position.y = 0;
     holder.updateMatrixWorld(true);
 
     if (holder.children.length > 0) {
-      const box = new THREE.Box3().setFromObject(holder);
-      const minY = isFinite(box.min.y) ? box.min.y : -1.6;
-      if (transformSettings.alignToFloor) {
+      _scratchBox.setFromObject(holder);
+      const minY = isFinite(_scratchBox.min.y) ? _scratchBox.min.y : -1.6;
+      if (transformSettingsRef.current.alignToFloor) {
         const floorY = -1.55;
         holder.position.y = floorY - minY;
         if (grid) grid.position.y = floorY;
@@ -446,8 +575,294 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         if (shadowPlane) shadowPlane.position.y = Math.min(-1.6, minY - 0.052);
         if (axes) axes.position.y = Math.min(-1.59, minY - 0.04);
       }
+      holder.updateMatrixWorld(true);
     }
-  }, [transformSettings, modelGroup]);
+  }, []);
+
+  useEffect(() => {
+    alignHolderToFloorRef.current = alignHolderToFloor;
+  }, [alignHolderToFloor]);
+
+  // Mold regeneration helper
+  const rebuildMold = useCallback(() => {
+    const moldHolder = moldHolderRef.current;
+    const holder = modelHolderRef.current;
+    const currentModel = modelGroupRef.current;
+    const currentMoldSettings = moldSettingsRef.current;
+    if (!moldHolder) return;
+
+    moldHolder.clear();
+
+    if (!currentModel || !currentMoldSettings.enabled) {
+      if (onMoldGroupCreatedRef.current) {
+        onMoldGroupCreatedRef.current({
+          moldGroup: new THREE.Group(),
+          partAGroup: new THREE.Group(),
+          partBGroup: new THREE.Group(),
+        });
+      }
+      return;
+    }
+
+    if (holder) {
+      holder.updateMatrixWorld(true);
+    }
+
+    const { moldGroup, partAGroup, partBGroup } = createMoldGroup(
+      currentModel,
+      currentMoldSettings
+    );
+
+    moldHolder.add(moldGroup);
+
+    if (onMoldGroupCreatedRef.current) {
+      onMoldGroupCreatedRef.current({ moldGroup, partAGroup, partBGroup });
+    }
+  }, []);
+
+  useEffect(() => {
+    rebuildMoldRef.current = rebuildMold;
+  }, [rebuildMold]);
+
+  // Re-generate silicone mold geometry when modelGroup or moldSettings change
+  useEffect(() => {
+    rebuildMold();
+  }, [modelGroup, moldSettings, rebuildMold]);
+
+  // Apply transform settings (scale, base quaternion, rotation, floor alignment)
+  useEffect(() => {
+    const holder = modelHolderRef.current;
+    if (!holder) return;
+
+    const isNewModel = prevModelGroupRef.current !== modelGroup;
+    prevModelGroupRef.current = modelGroup;
+
+    holder.scale.setScalar(transformSettings.scale);
+    const desiredQuat = computeHolderQuaternion(transformSettings, new THREE.Quaternion());
+
+    if (isNewModel || holder.quaternion.angleTo(desiredQuat) < 0.004) {
+      targetHolderQuatRef.current = null;
+      holder.quaternion.copy(desiredQuat);
+      alignHolderToFloor();
+      if (moldSettingsRef.current.enabled) {
+        rebuildMold();
+      }
+    } else {
+      targetHolderQuatRef.current = desiredQuat;
+      alignHolderToFloor();
+    }
+  }, [transformSettings, modelGroup, alignHolderToFloor, rebuildMold]);
+
+  // Auto-select largest flat base helper exposed via ref
+  useEffect(() => {
+    if (!autoSelectBaseRef) return;
+    autoSelectBaseRef.current = () => {
+      const holder = modelHolderRef.current;
+      if (!holder || holder.children.length === 0) return false;
+
+      // Ensure we read from the settled target quaternion if animating
+      if (targetHolderQuatRef.current) {
+        holder.quaternion.copy(targetHolderQuatRef.current);
+        targetHolderQuatRef.current = null;
+        alignHolderToFloorRef.current?.();
+      }
+
+      const bestNormal = findLargestFlatBaseNormal(holder);
+      if (!bestNormal) return false;
+
+      const currentQuat = computeHolderQuaternion(
+        transformSettingsRef.current,
+        new THREE.Quaternion()
+      );
+      const nextQuat = computeBaseAlignQuaternion(bestNormal, currentQuat);
+      onSelectBaseQuaternionRef.current([
+        nextQuat.x,
+        nextQuat.y,
+        nextQuat.z,
+        nextQuat.w,
+      ]);
+      return true;
+    };
+  }, [autoSelectBaseRef]);
+
+  // Interactive 3D Face Picking for Base Selection (hover preview + click/tap + Esc cancel)
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    const camera = cameraRef.current;
+    const holder = modelHolderRef.current;
+    const previewGroup = basePreviewGroupRef.current;
+    const coplanarMesh = coplanarOverlayMeshRef.current;
+    const discGroup = discIndicatorGroupRef.current;
+
+    if (!renderer || !camera || !holder || !previewGroup || !coplanarMesh || !discGroup) {
+      return;
+    }
+
+    const canvas = renderer.domElement;
+
+    const clearPreview = () => {
+      previewGroup.visible = false;
+      setHasHoverFace(false);
+    };
+
+    if (!isSelectingBase) {
+      clearPreview();
+      canvas.style.cursor = 'grab';
+      return;
+    }
+
+    canvas.style.cursor = 'crosshair';
+
+    // Snap any ongoing rotation so raycast matches displayed geometry
+    if (targetHolderQuatRef.current) {
+      holder.quaternion.copy(targetHolderQuatRef.current);
+      targetHolderQuatRef.current = null;
+      alignHolderToFloorRef.current?.();
+    }
+
+    let lastHoverTime = 0;
+    let pointerDownPos: { x: number; y: number } | null = null;
+    let lastCoplanarFaceKey = '';
+
+    const updateNdc = (clientX: number, clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      _pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      _pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const getModelIntersect = (): THREE.Intersection | null => {
+      const pickables: THREE.Object3D[] = [];
+      holder.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && obj.visible) {
+          pickables.push(obj);
+        }
+      });
+      if (pickables.length === 0) return null;
+
+      _raycaster.setFromCamera(_pointerNdc, camera);
+      const hits = _raycaster.intersectObjects(pickables, false);
+      return hits.length > 0 ? hits[0] : null;
+    };
+
+    const showPreviewAtHit = (hit: THREE.Intersection) => {
+      computeHitWorldNormal(hit, _raycaster.ray.direction, _hitNormal);
+
+      // Position disc & arrow slightly off the surface to avoid Z-fighting
+      discGroup.position.copy(hit.point).addScaledVector(_hitNormal, 0.015);
+      _previewQuat.setFromUnitVectors(_zAxis, _hitNormal);
+      discGroup.quaternion.copy(_previewQuat);
+
+      // Rebuild coplanar face highlight only when moving to a different mesh/face
+      const faceKey = `${hit.object.uuid}:${hit.faceIndex ?? -1}`;
+      if (faceKey !== lastCoplanarFaceKey) {
+        lastCoplanarFaceKey = faceKey;
+        const overlayGeo = buildCoplanarOverlayGeometry(hit);
+        coplanarMesh.geometry.dispose();
+        if (overlayGeo) {
+          coplanarMesh.geometry = overlayGeo;
+          coplanarMesh.matrix.copy(hit.object.matrixWorld);
+          coplanarMesh.visible = true;
+        } else {
+          coplanarMesh.geometry = new THREE.BufferGeometry();
+          coplanarMesh.visible = false;
+        }
+      } else {
+        coplanarMesh.matrix.copy(hit.object.matrixWorld);
+      }
+
+      previewGroup.visible = true;
+      setHasHoverFace(true);
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      if (now - lastHoverTime < 35) return;
+      lastHoverTime = now;
+
+      if (pointerDownPos) {
+        const moveDist = Math.hypot(
+          e.clientX - pointerDownPos.x,
+          e.clientY - pointerDownPos.y
+        );
+        if (moveDist > 6) {
+          clearPreview();
+          return;
+        }
+      }
+
+      updateNdc(e.clientX, e.clientY);
+      const hit = getModelIntersect();
+      if (hit) {
+        showPreviewAtHit(hit);
+      } else {
+        clearPreview();
+      }
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (!pointerDownPos) return;
+      const moveDist = Math.hypot(
+        e.clientX - pointerDownPos.x,
+        e.clientY - pointerDownPos.y
+      );
+      pointerDownPos = null;
+
+      // Ignore orbit/pan drags
+      if (moveDist > 6) return;
+
+      updateNdc(e.clientX, e.clientY);
+      const hit = getModelIntersect();
+      if (!hit) return;
+
+      computeHitWorldNormal(hit, _raycaster.ray.direction, _tempNormal);
+      const currentQuat = computeHolderQuaternion(
+        transformSettingsRef.current,
+        new THREE.Quaternion()
+      );
+      const nextBaseQuat = computeBaseAlignQuaternion(_tempNormal, currentQuat);
+
+      clearPreview();
+      onSelectBaseQuaternionRef.current([
+        nextBaseQuat.x,
+        nextBaseQuat.y,
+        nextBaseQuat.z,
+        nextBaseQuat.w,
+      ]);
+    };
+
+    const handlePointerLeave = () => {
+      clearPreview();
+      pointerDownPos = null;
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        clearPreview();
+        onToggleSelectingBaseRef.current(false);
+      }
+    };
+
+    canvas.addEventListener('pointermove', handlePointerMove);
+    canvas.addEventListener('pointerdown', handlePointerDown);
+    canvas.addEventListener('pointerup', handlePointerUp);
+    canvas.addEventListener('pointerleave', handlePointerLeave);
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      canvas.removeEventListener('pointermove', handlePointerMove);
+      canvas.removeEventListener('pointerdown', handlePointerDown);
+      canvas.removeEventListener('pointerup', handlePointerUp);
+      canvas.removeEventListener('pointerleave', handlePointerLeave);
+      window.removeEventListener('keydown', handleKeyDown);
+      clearPreview();
+      canvas.style.cursor = 'grab';
+    };
+  }, [isSelectingBase, modelGroup]);
 
   // Sync MaterialSettings to Three.js Meshes (Original File Materials vs Custom Studio PBR)
   useEffect(() => {
@@ -543,7 +958,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     renderer.shadowMap.enabled = lightingSettings.shadowsEnabled;
 
     if (controls) {
-      controls.autoRotate = lightingSettings.autoRotate;
+      controls.autoRotate = lightingSettings.autoRotate && !isSelectingBase;
       controls.autoRotateSpeed = lightingSettings.autoRotateSpeed;
     }
 
@@ -635,7 +1050,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         }
       }
     }
-  }, [lightingSettings]);
+  }, [lightingSettings, isSelectingBase]);
 
   const setCameraPreset = useCallback(
     (preset: CameraPresetView) => {
@@ -736,8 +1151,64 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         ))}
       </div>
 
+      {/* Active Base Selection Mode Instruction Bar (Solid dark surface for WebGL perf) */}
+      {isSelectingBase && (
+        <div className="absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-20 px-3 w-full max-w-xl pointer-events-none">
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-[#0E1017]/95 border border-emerald-500/50 shadow-2xl text-xs">
+            <div className="flex items-center gap-2 text-emerald-300 font-medium">
+              <Crosshair className="w-4 h-4 shrink-0 text-emerald-400" />
+              <span>
+                {hasHoverFace
+                  ? t(
+                      language,
+                      'Bu yüzeyi taban yapmak için tıklayın',
+                      'Click to place this face on the floor'
+                    )
+                  : t(
+                      language,
+                      'Taban olacak yüzeye tıklayın (Döndürmek için sürükleyin)',
+                      'Click a face to set as base (Drag to orbit)'
+                    )}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => autoSelectBaseRef?.current?.()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{t(language, 'En Geniş Yüzey', 'Auto Flat')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleSelectingBase(false)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <X className="w-3.5 h-3.5 shrink-0" />
+                <span>{t(language, 'İptal', 'Cancel')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Right-Edge Vertical Quick-Toggle Dock (Prevents bottom bar stacking on iPhone) */}
       <div className="lg:hidden absolute top-2.5 right-2.5 z-10 flex flex-col items-center gap-1 p-1 rounded-xl bg-black/60 backdrop-blur-md border border-white/10 shadow-xl">
+        <button
+          type="button"
+          onClick={() => onToggleSelectingBase(!isSelectingBase)}
+          className={`w-11 h-10 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-medium transition-colors cursor-pointer ${
+            isSelectingBase
+              ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/50'
+              : 'text-slate-300 hover:text-white'
+          }`}
+          title={t(language, 'Taban Yüzeyi Seç', 'Select Base Face')}
+        >
+          <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
+          <span>{t(language, 'Taban', 'Base')}</span>
+        </button>
+
         <button
           type="button"
           onClick={() => onUpdateLighting({ autoRotate: !lightingSettings.autoRotate })}
@@ -789,6 +1260,26 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
       {/* Desktop Bottom Floating Viewport Quick Toolbar */}
       <div className="hidden lg:flex absolute bottom-4 left-1/2 -translate-x-1/2 z-10 items-center gap-1.5 px-2 py-1.5 rounded-xl bg-black/65 backdrop-blur-md border border-white/10 shadow-xl">
+        <button
+          type="button"
+          onClick={() => onToggleSelectingBase(!isSelectingBase)}
+          className={`min-h-[36px] flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            isSelectingBase
+              ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/50'
+              : 'text-slate-300 hover:text-white hover:bg-white/5'
+          }`}
+          title={t(
+            language,
+            'Modelin taban olarak yere oturacak yüzeyini seç',
+            'Pick the face that should sit flat on the floor'
+          )}
+        >
+          <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
+          <span>{t(language, 'Taban Seç', 'Set Base')}</span>
+        </button>
+
+        <div className="w-px h-4 bg-white/10 mx-0.5 shrink-0" />
+
         <button
           type="button"
           onClick={() => onUpdateMaterial({ wireframe: !materialSettings.wireframe })}
