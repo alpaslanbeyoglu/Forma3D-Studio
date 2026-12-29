@@ -57,6 +57,43 @@ interface Viewport3DProps {
   loadingMessage: string;
   captureScreenshotRef: React.MutableRefObject<(() => void) | null>;
   autoSelectBaseRef?: React.MutableRefObject<(() => boolean) | null>;
+  onSnapshotCaptured?: (snapshot: { blob: Blob; url: string; fileName: string }) => void;
+}
+
+function disposeObjectResources(root: THREE.Object3D, skipMaterials?: Set<THREE.Material>): void {
+  const seenGeos = new Set<THREE.BufferGeometry>();
+  const seenMats = new Set<THREE.Material>();
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh | THREE.Line;
+    if (mesh.geometry && !seenGeos.has(mesh.geometry)) {
+      seenGeos.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    const mat = (mesh as THREE.Mesh).material;
+    if (!mat) return;
+    const list = Array.isArray(mat) ? mat : [mat];
+    for (const m of list) {
+      if (m && !seenMats.has(m) && !skipMaterials?.has(m)) {
+        seenMats.add(m);
+        // Dispose texture maps owned by material (skip shared cached textures? handled cautiously)
+        m.dispose();
+      }
+    }
+  });
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const gpu = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
 }
 
 const _raycaster = new THREE.Raycaster();
@@ -98,8 +135,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   loadingMessage,
   captureScreenshotRef,
   autoSelectBaseRef,
+  onSnapshotCaptured,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const onSnapshotCapturedRef = useRef(onSnapshotCaptured);
+  const isCapturingSnapshotRef = useRef(false);
+  const mountedModelRef = useRef<THREE.Group | null>(null);
+  const clonedOrigMaterialsRef = useRef<THREE.Material[]>([]);
+  const isSoftwareGlRef = useRef(false);
+
+  useEffect(() => {
+    onSnapshotCapturedRef.current = onSnapshotCaptured;
+  }, [onSnapshotCaptured]);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -192,18 +239,24 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     camera.position.set(3.8 * initDf, 2.6 * initDf, 4.4 * initDf);
     cameraRef.current = camera;
 
+    const isSoftwareGl = detectSoftwareWebGL();
+    isSoftwareGlRef.current = isSoftwareGl;
+    const isMobileTouch =
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      /iPad|iPhone|iPod|Android/i.test(navigator.userAgent);
+
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: true,
+        antialias: !isSoftwareGl,
         powerPreference: 'high-performance',
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
       });
     } catch {
       try {
         renderer = new THREE.WebGLRenderer({
           antialias: false,
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: false,
         });
       } catch {
         setWebglLost(true);
@@ -212,8 +265,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     }
 
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.shadowMap.enabled = true;
+    // Cap DPR to 1.5 on mobile touch devices and 1.0 on software WebGL to prevent VRAM reloads
+    const maxDpr = isSoftwareGl ? 1 : isMobileTouch ? 1.5 : 2;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = lightingSettings.exposure;
@@ -285,9 +340,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     ambientLightRef.current = ambientLight;
 
     const keyLight = new THREE.DirectionalLight(0xfff7ed, 2.8);
-    keyLight.castShadow = true;
-    keyLight.shadow.mapSize.width = 2048;
-    keyLight.shadow.mapSize.height = 2048;
+    keyLight.castShadow = !isSoftwareGl;
+    const shadowSize = isMobileTouch ? 1024 : 2048;
+    keyLight.shadow.mapSize.width = shadowSize;
+    keyLight.shadow.mapSize.height = shadowSize;
     keyLight.shadow.camera.near = 0.5;
     keyLight.shadow.camera.far = 25;
     const d = 4.5;
@@ -486,28 +542,107 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     };
   }, []);
 
-  // Expose screenshot function
+  // Expose safe async screenshot capture (toBlob + Blob URL, never giant base64 data: URI click)
   useEffect(() => {
     captureScreenshotRef.current = () => {
-      if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
-      rendererRef.current.render(sceneRef.current, cameraRef.current);
-      const dataUrl = rendererRef.current.domElement.toDataURL('image/png');
-      const a = document.createElement('a');
-      a.href = dataUrl;
-      a.download = `forma3d_render_${Date.now()}.png`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      if (isCapturingSnapshotRef.current) return;
+      const renderer = rendererRef.current;
+      const scene = sceneRef.current;
+      const camera = cameraRef.current;
+      if (!renderer || !scene || !camera) return;
+
+      const gl = renderer.getContext();
+      if (!gl || gl.isContextLost()) {
+        setWebglLost(true);
+        return;
+      }
+
+      isCapturingSnapshotRef.current = true;
+      const fileName = `forma3d_render_${Date.now()}.png`;
+      const canvas = renderer.domElement;
+
+      const finalizeBlob = (blob: Blob | null, ext = 'png') => {
+        isCapturingSnapshotRef.current = false;
+        if (!blob) return;
+        const safeName = ext === 'jpg' ? fileName.replace(/\.png$/, '.jpg') : fileName;
+        const url = URL.createObjectURL(blob);
+
+        if (onSnapshotCapturedRef.current) {
+          onSnapshotCapturedRef.current({ blob, url, fileName: safeName });
+        } else {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = safeName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+        }
+      };
+
+      const fallbackDownscaledJpeg = () => {
+        try {
+          const maxDim = 1280;
+          const scale = Math.min(1, maxDim / Math.max(canvas.width || 1, canvas.height || 1));
+          const off = document.createElement('canvas');
+          off.width = Math.max(1, Math.round((canvas.width || 1) * scale));
+          off.height = Math.max(1, Math.round((canvas.height || 1) * scale));
+          const ctx = off.getContext('2d');
+          if (!ctx) {
+            finalizeBlob(null);
+            return;
+          }
+          ctx.drawImage(canvas, 0, 0, off.width, off.height);
+          off.toBlob(
+            (b) => {
+              off.width = 0;
+              off.height = 0;
+              finalizeBlob(b, 'jpg');
+            },
+            'image/jpeg',
+            0.9
+          );
+        } catch {
+          finalizeBlob(null);
+        }
+      };
+
+      try {
+        // Render right before toBlob() in the same turn (safe with preserveDrawingBuffer: false)
+        renderer.render(scene, camera);
+        canvas.toBlob((blob) => {
+          if (blob) {
+            finalizeBlob(blob, 'png');
+          } else {
+            fallbackDownscaledJpeg();
+          }
+        }, 'image/png');
+      } catch {
+        fallbackDownscaledJpeg();
+      }
     };
   }, [captureScreenshotRef]);
 
-  // Mount / normalize modelGroup when changed
+  // Mount / normalize modelGroup when changed (and properly dispose previous model resources)
   useEffect(() => {
     const holder = modelHolderRef.current;
     const mat = sharedMaterialRef.current;
     if (!holder || !mat) return;
 
+    const prevModel = mountedModelRef.current;
+    if (prevModel && prevModel !== modelGroup) {
+      const skip = new Set<THREE.Material>([mat]);
+      disposeObjectResources(prevModel, skip);
+    }
+
+    // Dispose any cloned original materials from the previous model
+    for (const cloned of clonedOrigMaterialsRef.current) {
+      cloned.dispose();
+    }
+    clonedOrigMaterialsRef.current = [];
+
     holder.clear();
+    mountedModelRef.current = modelGroup;
     if (!modelGroup) return;
 
     // Normalize model bounding box to fit comfortably in a 3.2-unit sphere centered at origin
@@ -591,7 +726,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const currentMoldSettings = moldSettingsRef.current;
     if (!moldHolder) return;
 
-    moldHolder.clear();
+    // Dispose previous mold geometries & materials before clearing
+    while (moldHolder.children.length > 0) {
+      const oldChild = moldHolder.children[0];
+      moldHolder.remove(oldChild);
+      disposeObjectResources(oldChild);
+    }
 
     if (!currentModel || !currentMoldSettings.enabled) {
       if (onMoldGroupCreatedRef.current) {
@@ -870,6 +1010,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const holder = modelHolderRef.current;
     if (!mat || !holder) return;
 
+    // Dispose previous cloned original materials before creating new ones
+    for (const oldMat of clonedOrigMaterialsRef.current) {
+      oldMat.dispose();
+    }
+    clonedOrigMaterialsRef.current = [];
+
     if (materialSettings.useOriginalMaterials) {
       holder.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
@@ -887,6 +1033,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                 ? THREE.DoubleSide
                 : THREE.FrontSide;
               cloned.needsUpdate = true;
+              clonedOrigMaterialsRef.current.push(cloned);
               return cloned;
             };
 
@@ -894,7 +1041,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               ? orig.map(applyOrigProps)
               : applyOrigProps(orig);
           }
-          mesh.geometry.computeVertexNormals();
+          if (!mesh.geometry.attributes.normal) {
+            mesh.geometry.computeVertexNormals();
+          }
         }
       });
       return;
@@ -906,10 +1055,18 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     mat.clearcoat = materialSettings.clearcoat;
     mat.clearcoatRoughness = materialSettings.clearcoatRoughness;
     mat.ior = materialSettings.ior;
-    mat.transmission = materialSettings.transmission;
-    mat.thickness = materialSettings.transmission > 0 ? 1.2 : 0;
-    mat.opacity = materialSettings.opacity;
-    mat.transparent = materialSettings.opacity < 0.99 || materialSettings.transmission > 0.01;
+    // Skip transmission render-target pass on software WebGL / mobile to prevent VRAM crashes
+    const isLowVram =
+      isSoftwareGlRef.current ||
+      window.matchMedia?.('(pointer: coarse)').matches;
+    mat.transmission = isLowVram ? 0 : materialSettings.transmission;
+    mat.thickness = mat.transmission > 0 ? 1.2 : 0;
+    mat.opacity =
+      isLowVram && materialSettings.transmission > 0.05
+        ? Math.min(materialSettings.opacity, 0.38)
+        : materialSettings.opacity;
+    mat.transparent =
+      mat.opacity < 0.99 || materialSettings.transmission > 0.01;
     mat.emissive.set(materialSettings.emissiveColor);
     mat.emissiveIntensity = materialSettings.emissiveIntensity;
     mat.wireframe = materialSettings.wireframe;
@@ -926,12 +1083,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     mat.roughnessMap = procTex;
     mat.needsUpdate = true;
 
-    // Assign custom studio material and recompute normals if flatShading toggled
+    // Assign custom studio material (only compute normals if missing)
     holder.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
         mesh.material = mat;
-        mesh.geometry.computeVertexNormals();
+        if (!mesh.geometry.attributes.normal) {
+          mesh.geometry.computeVertexNormals();
+        }
       }
     });
   }, [modelGroup, materialSettings, lightingSettings.envIntensity]);
@@ -1015,9 +1174,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       rimLight.position.copy(pos);
     }
 
-    // Rebuild visual light direction helpers
+    // Rebuild visual light direction helpers (disposing old geometries/materials)
     if (helpersGroup) {
-      helpersGroup.clear();
+      while (helpersGroup.children.length > 0) {
+        const c = helpersGroup.children[0];
+        helpersGroup.remove(c);
+        disposeObjectResources(c);
+      }
       helpersGroup.visible = lightingSettings.showLightHelpers;
 
       if (lightingSettings.showLightHelpers) {

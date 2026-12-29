@@ -117,15 +117,15 @@ export function createMoldGroup(
   // Split offset in scene units
   const splitOffsetUnits = (settings.splitOffset / 100) * (size.y / 2);
 
-  // Silicone Translucent Material
+  // Silicone Translucent Material (avoid transmission render-target pass for mobile VRAM stability)
   const moldMaterial = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(settings.moldColor || '#38BDF8'),
     transparent: settings.transparentMold,
-    opacity: settings.transparentMold ? 0.65 : 0.95,
-    roughness: 0.15,
-    metalness: 0.05,
-    transmission: settings.transparentMold ? 0.6 : 0,
-    ior: 1.4,
+    opacity: settings.transparentMold ? 0.36 : 0.95,
+    roughness: 0.18,
+    metalness: 0.04,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.2,
     side: THREE.DoubleSide,
     depthWrite: !settings.transparentMold,
   });

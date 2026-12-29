@@ -99,6 +99,11 @@ export default function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isSelectingBase, setIsSelectingBase] = useState(false);
+  const [snapshotPreview, setSnapshotPreview] = useState<{
+    blob: Blob;
+    url: string;
+    fileName: string;
+  } | null>(null);
 
   const captureScreenshotRef = useRef<(() => void) | null>(null);
   const autoSelectBaseRef = useRef<(() => boolean) | null>(null);
@@ -395,6 +400,41 @@ export default function App() {
     setIsSelectingBase(false);
   }, []);
 
+  const handleCloseSnapshot = useCallback(() => {
+    setSnapshotPreview((prev) => {
+      if (prev?.url) {
+        setTimeout(() => URL.revokeObjectURL(prev.url), 1000);
+      }
+      return null;
+    });
+  }, []);
+
+  const handleSnapshotCaptured = useCallback(
+    (snapshot: { blob: Blob; url: string; fileName: string }) => {
+      const isIosOrMobile =
+        /iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+      if (isIosOrMobile) {
+        setSnapshotPreview((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return snapshot;
+        });
+        return;
+      }
+
+      // Safe Blob URL download on desktop (no giant data: URI)
+      const a = document.createElement('a');
+      a.href = snapshot.url;
+      a.download = snapshot.fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(snapshot.url), 5000);
+    },
+    []
+  );
+
   return (
     <div className="app-viewport-shell flex flex-col overflow-hidden bg-[#0B0D11] text-[#F1F5F9]">
       {/* Top Bar: Responsive header with Wordmark, Desktop Nav, and Action Buttons */}
@@ -601,6 +641,7 @@ export default function App() {
             loadingMessage={loadingMessage}
             captureScreenshotRef={captureScreenshotRef}
             autoSelectBaseRef={autoSelectBaseRef}
+            onSnapshotCaptured={handleSnapshotCaptured}
           />
         </main>
 
@@ -802,6 +843,70 @@ export default function App() {
         materialSettings={materialSettings}
         modelStats={modelStats}
       />
+
+      {/* Safe Mobile/iOS Snapshot Preview & Share Modal */}
+      {snapshotPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[#12151C] border border-white/10 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08]">
+              <h2 className="text-sm font-display font-bold text-white">
+                {t(language, 'Render Görüntüsü Hazır', 'Snapshot Ready')}
+              </h2>
+              <button
+                type="button"
+                onClick={handleCloseSnapshot}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 flex-1 overflow-auto flex flex-col items-center gap-3">
+              <img
+                src={snapshotPreview.url}
+                alt={snapshotPreview.fileName}
+                className="w-full max-h-[55vh] object-contain rounded-xl bg-[#0B0D11] border border-white/[0.06]"
+              />
+              <p className="text-[11px] text-slate-400 text-center">
+                {t(
+                  language,
+                  'Görsele basılı tutup Fotoğraflara kaydedebilir veya aşağıdaki düğmeleri kullanabilirsiniz.',
+                  'Press and hold the image to save to Photos, or use the buttons below.'
+                )}
+              </p>
+              <div className="w-full flex items-center gap-2">
+                {typeof navigator !== 'undefined' &&
+                  typeof navigator.share === 'function' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const file = new File(
+                            [snapshotPreview.blob],
+                            snapshotPreview.fileName,
+                            { type: snapshotPreview.blob.type || 'image/png' }
+                          );
+                          await navigator.share({ files: [file] });
+                        } catch {
+                          // user cancelled share
+                        }
+                      }}
+                      className="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      {t(language, 'Paylaş / Kaydet', 'Share / Save')}
+                    </button>
+                  )}
+                <a
+                  href={snapshotPreview.url}
+                  download={snapshotPreview.fileName}
+                  className="flex-1 py-2.5 px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-white text-xs font-semibold text-center transition-colors"
+                >
+                  {t(language, 'Dosya İndir', 'Download')}
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
